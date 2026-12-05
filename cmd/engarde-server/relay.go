@@ -27,6 +27,7 @@ func endpointOf(a *net.UDPAddr) endpoint {
 }
 
 type group struct {
+	key     protocol.Key
 	backend *net.UDPConn
 	paths   map[endpoint]*path
 }
@@ -62,22 +63,26 @@ func (r *relay) register(key protocol.Key, addr *net.UDPAddr, until, now time.Ti
 	defer r.mu.Unlock()
 	id := endpointOf(addr)
 	g := r.groups[key]
-	if old := r.paths[id]; old != nil {
-		if old.group == g {
-			atomic.StoreInt64(&old.lastReceived, now.Unix())
-			if until.After(old.until) {
-				old.until = until
-			}
-			return true
+	old := r.paths[id]
+	if old != nil && old.group == g {
+		atomic.StoreInt64(&old.lastReceived, now.Unix())
+		if until.After(old.until) {
+			old.until = until
 		}
-		if now.Before(old.until) {
-			return false
-		}
-		delete(old.group.paths, id)
-		delete(r.paths, id)
+		return true
 	}
+	// The verified cookie binds the address, the new identity and the issue
+	// time. All leases on this relay have the same duration, so comparing
+	// their deadlines also orders the proofs, independent of delivery order.
+	if old != nil && !until.After(old.until) {
+		return false
+	}
+	if g != nil && len(g.paths) >= maxPaths {
+		return false
+	}
+	replacingLastPath := old != nil && len(old.group.paths) == 1
 	if g == nil {
-		if len(r.groups) >= maxGroups {
+		if len(r.groups) >= maxGroups && !replacingLastPath {
 			return false
 		}
 		conn, err := net.DialUDP("udp4", nil, r.backend)
@@ -85,12 +90,18 @@ func (r *relay) register(key protocol.Key, addr *net.UDPAddr, until, now time.Ti
 			log.WithError(err).Warn("Opening WireGuard socket")
 			return false
 		}
-		g = &group{backend: conn, paths: make(map[endpoint]*path)}
+		g = &group{key: key, backend: conn, paths: make(map[endpoint]*path)}
 		r.groups[key] = g
 		go r.fromBackend(g)
 	}
-	if len(g.paths) >= maxPaths {
-		return false
+	// Commit the handoff only after checking capacity and opening the new
+	// backend socket. Other paths belonging to the former owner stay live.
+	if old != nil {
+		delete(old.group.paths, id)
+		if replacingLastPath {
+			delete(r.groups, old.group.key)
+			old.group.backend.Close()
+		}
 	}
 	route := &path{addr: addr, group: g, until: until, lastReceived: now.Unix()}
 	g.paths[id] = route

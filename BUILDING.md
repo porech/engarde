@@ -88,3 +88,7 @@ Common `GOOS`/`GOARCH` combinations:
 | darwin  | amd64, arm64 |
 
 See the full list with `go tool dist list`.
+
+## Testing
+
+Run `go test -race ./...` after building the frontend. The [network resilience suite](tests/network/README.md) runs the client and server with kernel WireGuard over isolated Docker networks and can exercise path loss, NAT changes and session recovery.

@@ -158,7 +158,7 @@ func TestRegistrationLimits(t *testing.T) {
 		t.Fatal("full group cannot renew")
 	}
 	if r.register(protocol.Key{2}, addr, until, now) {
-		t.Fatal("overwrote a live endpoint")
+		t.Fatal("equal-age proof replaced the current owner")
 	}
 	// Fill the registry without opening one OS socket per synthetic group.
 	for i := 1; len(r.groups) < maxGroups; i++ {
@@ -171,5 +171,78 @@ func TestRegistrationLimits(t *testing.T) {
 		if k != key {
 			delete(r.groups, k)
 		}
+	}
+}
+
+// A process restart creates a new client key. A NAT can keep the public
+// tuple unchanged while the old client's lease still has time to run.
+func TestRestartOnSameNATMapping(t *testing.T) {
+	backend := socket(t)
+	r := newRelay(socket(t), backend.LocalAddr().(*net.UDPAddr), protocol.Secret{}, 30, 0)
+	now := time.Now()
+	defer r.expire(now.Add(time.Minute))
+	restarted, untouched := socket(t), socket(t)
+	addr := restarted.LocalAddr().(*net.UDPAddr)
+	backup := untouched.LocalAddr().(*net.UDPAddr)
+	oldKey, newKey := protocol.Key{1}, protocol.Key{2}
+	first := now.Add(30 * time.Second)
+	newer := first.Add(time.Second)
+	if !r.register(oldKey, addr, first, now) || !r.register(oldKey, backup, first, now) {
+		t.Fatal("initial registration failed")
+	}
+	old := r.groups[oldKey]
+	if !r.register(newKey, addr, newer, now.Add(time.Second)) {
+		t.Fatal("fresh validation blocked by previous lease")
+	}
+	current := r.groups[newKey]
+	if current.backend.LocalAddr().String() == old.backend.LocalAddr().String() || len(old.paths) != 1 || old.paths[endpointOf(backup)] == nil {
+		t.Fatal("restart mixed the backend socket or the other uplink")
+	}
+	for _, stale := range []time.Time{first, newer} {
+		if r.register(oldKey, addr, stale, now.Add(2*time.Second)) {
+			t.Fatal("delayed proof reclaimed the moved endpoint")
+		}
+	}
+	data := make([]byte, 32)
+	data[0] = 4
+	send(t, backend, old.backend.LocalAddr().(*net.UDPAddr), data)
+	if got, _ := read(t, untouched); !bytes.Equal(got, data) {
+		t.Fatal("remaining path lost return traffic")
+	}
+	quiet(t, restarted)
+	send(t, backend, current.backend.LocalAddr().(*net.UDPAddr), data)
+	if got, _ := read(t, restarted); !bytes.Equal(got, data) {
+		t.Fatal("new owner lost return traffic")
+	}
+	quiet(t, untouched)
+	if !r.register(newKey, backup, newer, now.Add(time.Second)) {
+		t.Fatal("second path did not follow restarted client")
+	}
+	if len(r.groups) != 1 || len(current.paths) != 2 || len(old.paths) != 0 {
+		t.Fatal("orphan socket or lost path")
+	}
+}
+
+func TestFullTargetGroupLeavesCurrentPathIntact(t *testing.T) {
+	backend := socket(t)
+	r := newRelay(socket(t), backend.LocalAddr().(*net.UDPAddr), protocol.Secret{}, 30, 0)
+	now := time.Now()
+	defer r.expire(now.Add(time.Minute))
+	full, current := protocol.Key{1}, protocol.Key{2}
+	for i := 0; i < maxPaths; i++ {
+		addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10000 + i}
+		if !r.register(full, addr, now.Add(30*time.Second), now) {
+			t.Fatal("setup failed")
+		}
+	}
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 20000}
+	if !r.register(current, addr, now.Add(30*time.Second), now) {
+		t.Fatal("setup failed")
+	}
+	if r.register(full, addr, now.Add(31*time.Second), now.Add(time.Second)) {
+		t.Fatal("overfilled target group")
+	}
+	if r.paths[endpointOf(addr)].group != r.groups[current] || len(r.groups[current].paths) != 1 {
+		t.Fatal("failed handoff detached the current owner")
 	}
 }
