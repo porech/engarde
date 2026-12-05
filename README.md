@@ -6,7 +6,7 @@
 engarde is a network utility specifically designed to create a point-to-point tunnel over multiple network (typically Internet) connections, ensuring that the tunnel stays up and healty without a single delay or package loss, as long as at least one of the connections is working.
 
 ## How is it possible?
-engarde relies on the encryption and the de-duplication technology of the underlying WireGuard connection. It takes every UDP packet that is emitted by WireGuard and sends it through every avaliable connection. So, the first package that reaches its destination wins, and the others are silently discarded by WireGuard itself. In the same way, every response packet is sent to all the connected sockets, reaching the origin through all the connections.
+engarde relies on the encryption and the de-duplication technology of the underlying WireGuard connection. It takes every UDP packet that is emitted by WireGuard and sends it through every avaliable connection. So, the first package that reaches its destination wins, and the others are silently discarded by WireGuard itself. In the same way, each response is copied to the validated paths of the client it belongs to.
 
 ## Doesn't WireGuard already support roaming between different connections?
 It does, it's awesome and it's one of the things engarde relies on. WireGuard, however, sends its UDP packets over the default system interface for a specific route, usually the one used to access the Internet. If this interface goes down or loses access to the network, it's up to the operating system to detect it and change the routing table accordingly - and it doesn't always do it right.
@@ -95,8 +95,7 @@ server:
 That's it: engarde client will use 192.168.1.2 as destination, except for eth1 where 192.168.2.2 is used. You will just need to use the WireGuard IPs to communicate between the two servers: the packets will always find their way to the destination.
 
 ### Other scenarios
-There are a lot of other situations where engarde can make the difference: the connection doesn't have to be a point-to-point one, an entire network can be routed through a tunnel. Virtually, engarde can work in every situation where WireGuard can. For now, if you need to connect different clients to a single server you need to run a different instance of engarde-server, with the same dstAddr and different listen ports, and configure each client to talk with a different port.  
-We're looking into the possibility of making engarde inspect WireGuard handshakes to differentiate the clients, but it's still a work in progress.
+There are a lot of other situations where engarde can make the difference: the connection doesn't have to be a point-to-point one, an entire network can be routed through a tunnel. Virtually, engarde can work in every situation where WireGuard can. One engarde-server can serve multiple clients on the same public UDP port. Each client automatically registers its paths, including new interfaces and NAT port changes. Upgrade both ends together: the v2 UDP protocol requires a v2 client and server. The existing YAML works without any additional keys. See the [v2 wire protocol](docs/protocol-v2.md) for signaling, extension rules and resource limits.
 
 ## How can I check if everything is working?
 There is an Angular web interface embedded in both the client and the server. Please have a look to the comments in the [example config file](https://github.com/porech/engarde/blob/master/engarde.yml.sample) for more information about how to enable it.
@@ -136,9 +135,8 @@ So, I'm still ensuring that engarde compiles and works correctly, as I use it my
 I think engarde has a lot of potential in other fields, and those are the things I would do if I had time (from the simpler to the harder):
 1. Re-organize all code that I wrote years ago when I didn't know how to do that, it's quite a mess
 2. Have a single executable for both client and server, and let the configuration decide what to start as
-3. Allow to have a single instance host multiple configurations, instead of having to start a process for each client on the server
-4. Avoid overlaying Wireguard but use an userspace implementation of Wireguard that directly creates the VPN. This would probably allow to differentiate the connecting clients and avoid using a separate port for each client
-5. Make it a software and not a hack: something that can be installed with a package and configured easily. I look at the Tailscale setup and usage experience and I see what I'd love engarde to be
+3. Avoid overlaying Wireguard but use an userspace implementation of Wireguard that directly creates the VPN.
+4. Make it a software and not a hack: something that can be installed with a package and configured easily. I look at the Tailscale setup and usage experience and I see what I'd love engarde to be
 
 I'll probably never make all of this, but if you think engarde deserves some care and are willing to contribute, this is what I think is useful to do. I'd love it!
 

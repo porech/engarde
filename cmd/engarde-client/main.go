@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"io/ioutil"
 	"net"
 	"os"
@@ -8,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/porech/engarde/v2/internal/protocol"
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v2"
 )
@@ -37,17 +40,24 @@ type dstOverride struct {
 }
 
 type sendingRoutine struct {
-	SrcSock   *net.UDPConn
-	SrcAddr   string
-	DstAddr   *net.UDPAddr
-	LastRec   int64
-	IsClosing bool
+	SrcSock    *net.UDPConn
+	SrcAddr    string
+	DstAddr    *net.UDPAddr
+	LastRec    int64
+	validation validation
 }
 
 var sendingChannels map[string]*sendingRoutine
 var clConfig clientConfig
 var exclusionSwaps map[string]bool
-var sendingChannelsMutex *sync.RWMutex
+var sendingChannelsMutex sync.RWMutex
+var exclusionsMutex sync.RWMutex
+var identity ed25519.PrivateKey
+var publicID protocol.Key
+
+// Protected by sendingChannelsMutex, together with the path states.
+var localPeer *net.UDPAddr
+var pending []byte
 
 // Version is passed by the compiler
 var Version = "UNOFFICIAL BUILD"
@@ -59,10 +69,9 @@ func handleErr(err error, msg string) {
 }
 
 func isSwapped(name string) bool {
-	if _, ok := exclusionSwaps[name]; ok {
-		return true
-	}
-	return false
+	exclusionsMutex.RLock()
+	defer exclusionsMutex.RUnlock()
+	return exclusionSwaps[name]
 }
 
 func isExcluded(name string) bool {
@@ -75,20 +84,13 @@ func isExcluded(name string) bool {
 }
 
 func swapExclusion(ifname string) {
-	if isSwapped(ifname) {
+	exclusionsMutex.Lock()
+	defer exclusionsMutex.Unlock()
+	if exclusionSwaps[ifname] {
 		delete(exclusionSwaps, ifname)
 	} else {
 		exclusionSwaps[ifname] = true
 	}
-}
-
-func interfaceExists(interfaces []net.Interface, name string) bool {
-	for _, iface := range interfaces {
-		if iface.Name == name {
-			return true
-		}
-	}
-	return false
 }
 
 func isAddressAllowed(addr string) bool {
@@ -144,65 +146,46 @@ func listInterfaces() {
 	}
 }
 
-func terminateRoutine(routine *sendingRoutine, ifname string, deleteFromSlice bool) {
-	routine.IsClosing = true
-	routine.SrcSock.Close()
-	if deleteFromSlice {
-		sendingChannelsMutex.Lock()
-		delete(sendingChannels, ifname)
-		sendingChannelsMutex.Unlock()
-	}
+// Caller holds sendingChannelsMutex for writing.
+func removeRoutine(ifname string) {
+	sendingChannels[ifname].SrcSock.Close()
+	delete(sendingChannels, ifname)
 }
 
-func updateAvailableInterfaces(wgSock *net.UDPConn, wgAddr **net.UDPAddr) {
+func updateAvailableInterfaces(wgSock *net.UDPConn) {
 	for {
 		interfaces, err := net.Interfaces()
 		if err != nil {
 			time.Sleep(1 * time.Second)
 			continue
 		}
-		// Delete unavailable interfaces
-		for ifname, routine := range sendingChannels {
-			if !interfaceExists(interfaces, ifname) {
-				log.Info("Interface '" + ifname + "' no longer exists, deleting it")
-				terminateRoutine(routine, ifname, true)
-				continue
-			}
-			if isExcluded(ifname) {
-				log.Info("Interface '" + ifname + "' is now excluded, deleting it")
-				terminateRoutine(routine, ifname, true)
-				continue
-			}
-			iface, err := net.InterfaceByName(ifname)
-			if err != nil {
-				continue
-			}
-			ifaddr := getAddressByInterface(*iface)
-			if ifaddr != routine.SrcAddr {
-				log.Info("Interface '" + ifname + "' changed address, re-creating socket")
-				terminateRoutine(routine, ifname, true)
-				continue
+		// Enumerating interfaces, resolving DNS and opening sockets may block.
+		// Keep these operations outside the forwarding lock.
+		available := make(map[string]string)
+		for _, iface := range interfaces {
+			if !isExcluded(iface.Name) {
+				if address := getAddressByInterface(iface); address != "" {
+					available[iface.Name] = address
+				}
 			}
 		}
-		for _, iface := range interfaces {
-			ifname := iface.Name
-			if isExcluded(ifname) {
-				continue
+		sendingChannelsMutex.Lock()
+		for name, r := range sendingChannels {
+			if available[name] != r.SrcAddr {
+				removeRoutine(name)
+			} else {
+				delete(available, name)
 			}
-			if _, ok := sendingChannels[ifname]; ok {
-				continue
-			}
-			ifaddr := getAddressByInterface(iface)
-			if ifaddr != "" {
-				log.Info("New interface '" + ifname + "' with IP '" + ifaddr + "', adding it")
-				createSendThread(ifname, getAddressByInterface(iface), wgSock, wgAddr)
-			}
+		}
+		sendingChannelsMutex.Unlock()
+		for name, address := range available {
+			createSendThread(name, address, wgSock)
 		}
 		time.Sleep(1 * time.Second)
 	}
 }
 
-func createSendThread(ifname, sourceAddr string, wgSock *net.UDPConn, wgAddr **net.UDPAddr) {
+func createSendThread(ifname, sourceAddr string, wgSock *net.UDPConn) {
 	dst := getDstByIfname(ifname)
 	dstAddr, err := net.ResolveUDPAddr("udp4", dst)
 	if err != nil {
@@ -220,85 +203,16 @@ func createSendThread(ifname, sourceAddr string, wgSock *net.UDPConn, wgAddr **n
 		return
 	}
 
-	routine := sendingRoutine{
-		SrcSock:   sock,
-		SrcAddr:   sourceAddr,
-		DstAddr:   dstAddr,
-		IsClosing: false,
-	}
-	ptrRoutine := &routine
-
-	go wgWriteBack(ifname, ptrRoutine, wgSock, wgAddr)
+	routine := &sendingRoutine{SrcSock: sock, SrcAddr: sourceAddr, DstAddr: dstAddr}
 	sendingChannelsMutex.Lock()
-	sendingChannels[ifname] = ptrRoutine
+	sendingChannels[ifname] = routine
 	sendingChannelsMutex.Unlock()
-}
-
-func wgWriteBack(ifname string, routine *sendingRoutine, wgSock *net.UDPConn, wgAddr **net.UDPAddr) {
-	buffer := make([]byte, 1500)
-	var n int
-	var err error
-	for {
-		n, _, err = routine.SrcSock.ReadFromUDP(buffer)
-		if routine.IsClosing {
-			return
-		}
-		if err != nil {
-			log.Warn("Error reading from '" + ifname + "', re-creating socket")
-			terminateRoutine(routine, ifname, true)
-			return
-		}
-		routine.LastRec = time.Now().Unix()
-		_, err = wgSock.WriteToUDP(buffer[:n], *wgAddr)
-		if err != nil {
-			log.Warn("Error writing to WireGuard")
-		}
-	}
-}
-
-func receiveFromWireguard(wgsock *net.UDPConn, sourceAddr **net.UDPAddr) {
-	buffer := make([]byte, 1500)
-	var n int
-	var srcAddr *net.UDPAddr
-	var routine *sendingRoutine
-	var err error
-	var ifname string
-	var toDelete []string
-	for {
-		n, srcAddr, err = wgsock.ReadFromUDP(buffer)
-		if err != nil {
-			log.Warn("Error reading from Wireguard")
-			continue
-		}
-		*sourceAddr = srcAddr
-		sendingChannelsMutex.RLock()
-		for ifname, routine = range sendingChannels {
-			if clConfig.WriteTimeout > 0 {
-				err = routine.SrcSock.SetWriteDeadline(time.Now().Add(clConfig.WriteTimeout * time.Millisecond))
-				if err != nil {
-					log.WithError(err).Warn("Error setting source socket write deadline to " + clConfig.WriteTimeout.String())
-				}
-			}
-			_, err = routine.SrcSock.WriteToUDP(buffer[:n], routine.DstAddr)
-			if err != nil {
-				log.Warn("Error writing to '" + ifname + "', re-creating socket")
-				terminateRoutine(routine, ifname, false)
-				toDelete = append(toDelete, ifname)
-			}
-		}
-		sendingChannelsMutex.RUnlock()
-		sendingChannelsMutex.Lock()
-		for _, ifname = range toDelete {
-			delete(sendingChannels, ifname)
-		}
-		toDelete = toDelete[:0]
-		sendingChannelsMutex.Unlock()
-	}
+	go runPath(ifname, routine, wgSock)
 }
 
 func printVersion() {
 	if Version != "" {
-		print("engarde-client ver. " + Version + "\r\n")
+		print("engarde-client (protocol v2) ver. " + Version + "\r\n")
 	}
 }
 
@@ -323,7 +237,10 @@ func main() {
 		return
 	}
 
-	sendingChannelsMutex = &sync.RWMutex{}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	handleErr(err, "Generating temporary client identity")
+	copy(publicID[:], pub)
+	identity = priv
 
 	yamlFile, err := ioutil.ReadFile(configName)
 	handleErr(err, "Reading config file "+configName+" failed")
@@ -347,9 +264,7 @@ func main() {
 	}
 	exclusionSwaps = make(map[string]bool)
 
-	var wireguardAddr *net.UDPAddr
 	sendingChannels = make(map[string]*sendingRoutine)
-	ptrWireguardAddr := &wireguardAddr
 
 	WireguardListenAddr, err := net.ResolveUDPAddr("udp4", clConfig.ListenAddr)
 	handleErr(err, "main 1")
@@ -360,6 +275,6 @@ func main() {
 	if clConfig.WebManager.ListenAddr != "" {
 		go webserver(clConfig.WebManager.ListenAddr, clConfig.WebManager.Username, clConfig.WebManager.Password)
 	}
-	go updateAvailableInterfaces(WireguardSocket, ptrWireguardAddr)
-	receiveFromWireguard(WireguardSocket, ptrWireguardAddr)
+	go updateAvailableInterfaces(WireguardSocket)
+	receiveFromWireguard(WireguardSocket)
 }

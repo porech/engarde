@@ -94,7 +94,9 @@ func webGetList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		if routine, ok := sendingChannels[ifname]; ok {
+		sendingChannelsMutex.RLock()
+		routine := sendingChannels[ifname]
+		if routine != nil && time.Now().Before(routine.validation.until) {
 			respLast := time.Now().Unix() - routine.LastRec
 			rspIface := webInterface{
 				Name:          ifname,
@@ -106,9 +108,11 @@ func webGetList(w http.ResponseWriter, r *http.Request) {
 			if routine.LastRec > 0 {
 				rspIface.Last = &respLast
 			}
+			sendingChannelsMutex.RUnlock()
 			rspInterfaces = append(rspInterfaces, rspIface)
 			continue
 		} else {
+			sendingChannelsMutex.RUnlock()
 			rspIface := webInterface{
 				Name:          ifname,
 				Label:         label,
@@ -139,7 +143,9 @@ func webGetList(w http.ResponseWriter, r *http.Request) {
 }
 
 func webResetExclusions(w http.ResponseWriter, r *http.Request) {
+	exclusionsMutex.Lock()
 	exclusionSwaps = make(map[string]bool)
+	exclusionsMutex.Unlock()
 	rsp, err := json.Marshal(struct {
 		Status string `json:"status"`
 	}{"ok"})

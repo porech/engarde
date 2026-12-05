@@ -57,17 +57,7 @@ func webHandleFileServer(webFS fs.FS) http.HandlerFunc {
 }
 
 func webGetList(w http.ResponseWriter, r *http.Request) {
-	rspSockets := []webSocket{}
-	for address, client := range clients {
-		last := time.Now().Unix() - client.Last
-		rspSocket := webSocket{
-			Address: address,
-		}
-		if client.Last > 0 {
-			rspSocket.Last = &last
-		}
-		rspSockets = append(rspSockets, rspSocket)
-	}
+	rspSockets := router.snapshot(time.Now())
 
 	rspObject := struct {
 		Type          string      `json:"type"`

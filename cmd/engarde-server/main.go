@@ -1,12 +1,13 @@
 package main
 
 import (
+	"crypto/rand"
+	"math"
 	"net"
 	"os"
-	"strconv"
-	"sync"
 	"time"
 
+	"github.com/porech/engarde/v2/internal/protocol"
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v2"
 )
@@ -28,14 +29,7 @@ type serverConfig struct {
 	} `yaml:"webManager"`
 }
 
-// ConnectedClient contains the information about a client
-type ConnectedClient struct {
-	Addr *net.UDPAddr
-	Last int64
-}
-
-var clients map[string]*ConnectedClient
-var clientsMutex *sync.RWMutex
+var router *relay
 var srConfig serverConfig
 
 // Version is passed by the compiler
@@ -47,18 +41,9 @@ func handleErr(err error, msg string) {
 	}
 }
 
-func getClientByAddr(addr *net.UDPAddr) *ConnectedClient {
-	for _, client := range clients {
-		if string(client.Addr.IP) == string(addr.IP) && client.Addr.Port == addr.Port {
-			return client
-		}
-	}
-	return nil
-}
-
 func printVersion() {
 	if Version != "" {
-		print("engarde-server ver. " + Version + "\r\n")
+		print("engarde-server (protocol v2) ver. " + Version + "\r\n")
 	}
 }
 
@@ -101,110 +86,23 @@ func main() {
 		srConfig.WriteTimeout = 10
 	}
 
-	clients = make(map[string]*ConnectedClient)
-	clientsMutex = &sync.RWMutex{}
-
+	if srConfig.ClientTimeout < 1 || srConfig.ClientTimeout > math.MaxUint32 {
+		log.Fatal("clientTimeout must be a positive uint32 in seconds")
+	}
 	WireguardAddr, err := net.ResolveUDPAddr("udp4", srConfig.DstAddr)
 	handleErr(err, "Cannot resolve destination address")
-	WireguardSource, err := net.ResolveUDPAddr("udp4", "0.0.0.0:0")
-	handleErr(err, "Cannot resolve listen address")
-	WireguardSocket, err := net.ListenUDP("udp", WireguardSource)
-	handleErr(err, "Cannot initialize Wireguard socket")
-
 	ClientsListenAddr, err := net.ResolveUDPAddr("udp4", srConfig.ListenAddr)
 	handleErr(err, "Cannot resolve listen address")
-	ClientSocket, err := net.ListenUDP("udp", ClientsListenAddr)
+	ClientSocket, err := net.ListenUDP("udp4", ClientsListenAddr)
 	handleErr(err, "Cannot create listen socket")
 	log.Info("Listening on " + srConfig.ListenAddr)
 
+	var secret protocol.Secret
+	_, err = rand.Read(secret[:])
+	handleErr(err, "Generating path-cookie secret")
+	router = newRelay(ClientSocket, WireguardAddr, secret, uint32(srConfig.ClientTimeout), srConfig.WriteTimeout*time.Millisecond)
 	if srConfig.WebManager.ListenAddr != "" {
 		go webserver(srConfig.WebManager.ListenAddr, srConfig.WebManager.Username, srConfig.WebManager.Password)
 	}
-	go receiveFromWireguard(WireguardSocket, ClientSocket)
-	receiveFromClient(ClientSocket, WireguardSocket, WireguardAddr)
-}
-
-func receiveFromClient(socket, wgSocket *net.UDPConn, wgAddr *net.UDPAddr) {
-	buffer := make([]byte, 1500)
-	var currentTime int64
-	var n int
-	var srcAddr *net.UDPAddr
-	var srcAddrS string
-	var client *ConnectedClient
-	var exists bool
-	var err error
-	for {
-		n, srcAddr, err = socket.ReadFromUDP(buffer)
-		if err != nil {
-			log.Warn("Error reading from client")
-			continue
-		}
-
-		// Check if client exists
-		currentTime = time.Now().Unix()
-		srcAddrS = srcAddr.IP.String() + ":" + strconv.Itoa(srcAddr.Port)
-		clientsMutex.RLock()
-		client, exists = clients[srcAddrS]
-		clientsMutex.RUnlock()
-		if exists {
-			client.Last = currentTime
-		} else {
-			log.Info("New client connected: '" + srcAddrS + "'")
-			newClient := ConnectedClient{
-				Addr: srcAddr,
-				Last: currentTime,
-			}
-			clientsMutex.Lock()
-			clients[srcAddrS] = &newClient
-			clientsMutex.Unlock()
-		}
-		_, err = wgSocket.WriteToUDP(buffer[:n], wgAddr)
-		if err != nil {
-			log.Warn("Error writing to WireGuard")
-		}
-	}
-}
-
-func receiveFromWireguard(wgSocket, socket *net.UDPConn) {
-	buffer := make([]byte, 1500)
-	var n int
-	var client *ConnectedClient
-	var currentTime int64
-	var clientAddr string
-	var err error
-	var toDelete []string
-	for {
-		n, _, err = wgSocket.ReadFromUDP(buffer)
-		if err != nil {
-			log.Warn("Error reading from WireGuard")
-			continue
-		}
-		currentTime = time.Now().Unix()
-		clientsMutex.RLock()
-		for clientAddr, client = range clients {
-			if client.Last > currentTime-srConfig.ClientTimeout {
-				if srConfig.WriteTimeout > 0 {
-					err = socket.SetWriteDeadline(time.Now().Add(srConfig.WriteTimeout * time.Millisecond))
-					if err != nil {
-						log.WithError(err).Warn("Error setting write deadline to " + srConfig.WriteTimeout.String())
-					}
-				}
-				_, err = socket.WriteToUDP(buffer[:n], client.Addr)
-				if err != nil {
-					log.Warn("Error writing to client '" + clientAddr + "', terminating it")
-					toDelete = append(toDelete, clientAddr)
-				}
-			} else {
-				log.Info("Client '" + clientAddr + "' timed out")
-				toDelete = append(toDelete, clientAddr)
-			}
-		}
-		clientsMutex.RUnlock()
-		clientsMutex.Lock()
-		for _, clientAddr = range toDelete {
-			delete(clients, clientAddr)
-		}
-		clientsMutex.Unlock()
-		toDelete = toDelete[:0]
-	}
+	handleErr(router.serve(), "Reading client socket")
 }

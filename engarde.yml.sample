@@ -48,8 +48,8 @@ server:
   listenAddr: "0.0.0.0:59501"
   # The destination address to contact WireGuard on the server
   dstAddr: "127.0.0.1:59301"
-  # Client timeout in seconds. If a client doesn't send any packet for n seconds, engarde stops sending it packets.
-  # You will need to set it to a slightly higher value than the PersistentKeepalive option in WireGuard clients.
+  # Path validation lease in seconds. The v2 client renews halfway through the lease,
+  # including on idle interfaces. WireGuard keepalives are independent of this setting.
   clientTimeout: 30
   # A timeout in milliseconds for socket writes. You can try to lower it if you're experiencing latency peaks, or raising it if the connection is unstable.
   # You can disable write timeout by setting a negative value (like -1), but it's easy to have issues if you need low latency.
