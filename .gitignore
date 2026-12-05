@@ -1,3 +1,4 @@
 /dist
 .DS_Store
 internal/assets/browser
+__pycache__/

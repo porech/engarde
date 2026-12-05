@@ -80,7 +80,6 @@ def wg(node, ip):
     inside(node, "wg", "set", "wg0", "listen-port", "51820", "private-key", "/tmp/wg.key")
     inside(node, "ip", "address", "add", ip + "/24", "dev", "wg0")
     inside(node, "ip", "link", "set", "wg0", "mtu", "1420", "up")
-    docker("exec", "-d", node, "python3", "/suite/traffic.py", "receive", ip)
     return inside(node, "wg", "show", "wg0", "public-key")
 
 
@@ -274,6 +273,8 @@ def suite(cleanup, bins, soak, lease, case):
             "endpoint",
             "127.0.0.1:59401",
         )
+    for node, ip in (s, a, b):
+        docker("exec", "-d", node, "python3", "/suite/traffic.py", "receive", ip)
     manager = {"listenAddr": "127.0.0.1:19001"}
     server_cfg = {
         "listenAddr": "0.0.0.0:59501",

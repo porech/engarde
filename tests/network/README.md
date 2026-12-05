@@ -20,3 +20,43 @@ The scenarios exercise interface removal, reattachment under a new IP, high late
 Use the cold-peer comparison to measure resumption after 190 seconds of inactivity. One tunnel runs through Engarde and another goes directly over the same Docker bridge. One side initiates the handshake before the steady bidirectional measurement.
 
 The simultaneous-initiation diagnostic creates fresh WireGuard peer state, sets 80 ms of delay in each direction and starts traffic at both ends on a common clock. It prints the direct control and Engarde results even if both stall. It also checks one-sided initiation and subsequent traffic. The keepalive case sets WireGuard PersistentKeepalive to 25 seconds on each client, lets the applications idle for 190 seconds, verifies the age of both handshakes and repeats the synchronized traffic test.
+
+## Throughput and process CPU
+
+`benchmark.py` compares pairs of Linux client and server binaries on the same Docker engine. Each trial creates a WireGuard tunnel and sends UDP payloads (1200 bytes by default, configurable with `--payload`) with iperf3 in each direction separately. One or two isolated bridges carry the replicated traffic. The runner checks the packet counters on each client interface and records the offered, sent and received rates, UDP loss and CPU used by each Engarde process. CPU is user plus system time divided by the traffic duration, with 100% representing one core. The iperf3 processes and kernel WireGuard workers are outside the process CPU measurement.
+
+Prepare a directory for each build. Use the architecture of the Docker engine (for example `arm64`), and the same Go version for every revision. From each checkout, after `make frontend`, run:
+
+```sh
+out=/tmp/engarde-bench-v2   # choose a different directory for each revision
+mkdir -p "$out"
+for role in client server; do
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o "$out/$role" "./cmd/engarde-$role"
+done
+```
+
+Run the benchmark from the v2 checkout. Each line of output is one JSON measurement. Repeats alternate build order. Keep the engine idle during the run, compare the medians at equal delivered throughput, and check loss before interpreting CPU under saturation.
+
+```sh
+python3 tests/network/benchmark.py /tmp/engarde-bench-master /tmp/engarde-bench-v2 \
+    --paths 1 2 --rates 100 300 600 --seconds 6 --repeat 3 > results.jsonl
+```
+
+### Reference measurements
+
+The table shows the median of three runs of the command above on a Linux ARM64 Docker VM with two vCPUs. Both revisions used Go 1.26.4, kernel WireGuard, one Engarde client and one server. CPU is the median of the sum of both processes, measured as a percentage of one core. Upstream and downstream ran separately. These measurements cover virtual network interfaces. Router CPUs and physical interfaces may yield different results.
+
+| Paths | Offered Mbit/s | CPU upstream, master / v2 | CPU downstream, master / v2 |
+| --- | ---: | ---: | ---: |
+| 1 | 100 | 35.4 / 34.4 | 35.1 / 33.7 |
+| 1 | 300 | 42.3 / 42.3 | 41.7 / 40.5 |
+| 1 | 600 | 58.5 / 58.3 | 58.3 / 57.0 |
+| 2 | 100 | 39.2 / 39.0 | 45.1 / 45.3 |
+| 2 | 300 | 52.6 / 52.2 | 62.9 / 63.4 |
+| 2 | 600 | 74.4 / 74.7 | 79.4 / 80.2 |
+
+At 600 Mbit/s on two paths, median v2 delivery was 599.11 Mbit/s upstream and 599.67 Mbit/s downstream, with 0.131% and 0.054% UDP loss respectively. Master (`3492df90`) delivered 598.48 and 599.75 Mbit/s. A separate CPU profile of v2 (`79c74f0f`) at that load attributed 81% of client samples and 83% of server samples to the Linux system call entry point.
+
+Two additional four-second trials per direction used 128-byte payloads on two paths. Both revisions delivered 25 Mbit/s without loss. At 100 Mbit/s offered (about 98,000 application packets per second), v2 delivered 91.46 Mbit/s upstream and 97.43 downstream. Master delivered 91.35 and 97.62 Mbit/s. These packet-rate limits were measured on the entire tunnel and VM.
+
+A local experiment connected each client UDP socket to its fixed server endpoint. At 300 and 600 Mbit/s with 1200-byte payloads it saved 0.6–1.2 percentage points of combined CPU in the median of three trials. With 128-byte payloads at 100 Mbit/s it delivered 93.31 Mbit/s upstream and 99.02 downstream in two trials. CPU stayed close to baseline. The production client retains its existing UDP socket behavior.
