@@ -24,8 +24,11 @@ jobs:
       with:
         go-version: '1.25.3'
 
+    - name: Test headless binaries from a clean checkout
+      run: go test -race -tags headless ./...
+
     - name: Build Go application
-      run: make
+      run: make -j2
 
     - name: Deploy to GitHub Pages
       run: |

@@ -15,7 +15,7 @@ if [ "$GITHUB_REF" != "" ]; then
     else
         version="$commit ($branch)"
     fi
-elif [ $(which git) != "" ]; then
+elif git rev-parse --verify HEAD >/dev/null 2>&1; then
     commit=$(git rev-parse HEAD | head -c 7);
     branch=$(git rev-parse --abbrev-ref HEAD);
     if [ "$branch" = "master" ]; then
@@ -39,4 +39,8 @@ if [ "$GOOS" = "windows" ]; then
 fi
 
 echo "Building $type for $GOOS $dstArch - ver. $version"
-go build -ldflags "-s -w -X 'main.Version=$version'" -o dist/$GOOS/$dstArch/$dstName ./cmd/engarde-$type
+build_args=()
+if [[ "$WEBMANAGER" == 0 ]]; then
+    build_args+=(-tags=headless)
+fi
+go build "${build_args[@]}" -ldflags "-s -w -X 'main.Version=$version'" -o dist/$GOOS/$dstArch/$dstName ./cmd/engarde-$type

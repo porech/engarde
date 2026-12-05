@@ -126,6 +126,11 @@ func (r *relay) expire(now time.Time) {
 	}
 }
 
+type webSocket struct {
+	Address string `json:"address"`
+	Last    *int64 `json:"last"`
+}
+
 func (r *relay) snapshot(now time.Time) []webSocket {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

@@ -1,3 +1,6 @@
+//go:build !headless
+// +build !headless
+
 package main
 
 import (
@@ -11,11 +14,6 @@ import (
 	"github.com/porech/engarde/v2/internal/assets"
 	log "github.com/sirupsen/logrus"
 )
-
-type webSocket struct {
-	Address string `json:"address"`
-	Last    *int64 `json:"last"`
-}
 
 func webBasicAuth(handler http.HandlerFunc, username, password, realm string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

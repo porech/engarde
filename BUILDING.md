@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **Go** (1.16 or later)
+- **Go** (the release workflow uses 1.25.3 for the full matrix, including Windows ARM32)
 - **Node.js** (22.x recommended) and **npm** -- only needed for the web management frontend
 - **Git** -- used to embed version information in the binaries
 - **Make** -- for the automated build
@@ -33,26 +33,24 @@ make client         # client for all platforms
 make server-linux-amd64  # single target
 ```
 
-Run `grep '^[a-z]' Makefile` to see all available targets.
+Platform and single-binary targets prepare the frontend automatically, including with parallel Make. MIPS targets are available on request, for example `make linux-mipsle`. They are outside the default release matrix.
+
+### Build without the web manager
+
+A headless build needs Go and skips Node.js, npm and the generated frontend assets. It runs the relay with the same configuration. If `webManager.listenAddr` is set, the process logs a warning and leaves the HTTP listener disabled, including its management API.
+
+```sh
+make -j4 WEBMANAGER=0 linux-mipsle
+# Or build directly for the current host
+go build -tags headless ./cmd/engarde-client
+go build -tags headless ./cmd/engarde-server
+```
 
 ## Manual build
 
-If you need more control over the build process, you can run each step separately.
-
 ### 1. Build the frontend
 
-The web management UI is an Angular application in the `webmanager/` directory. The compiled assets are embedded into the Go binaries at build time.
-
-```sh
-cd webmanager
-npm install
-npm run build-prod
-cd ..
-rm -rf internal/assets/browser
-cp -r webmanager/dist/webmanager/browser internal/assets/
-```
-
-This only needs to be done once (or whenever you modify the frontend). If you skip this step, the binaries will use whatever assets are already in `internal/assets/`.
+Run `make frontend` to prepare the Angular assets for a direct Go build with the web manager. Make tracks the frontend sources and configuration and embeds the generated files from `internal/assets/browser/`.
 
 ### 2. Build the Go binaries
 
@@ -91,4 +89,4 @@ See the full list with `go tool dist list`.
 
 ## Testing
 
-Run `go test -race ./...` after building the frontend. The [network resilience suite](tests/network/README.md) runs the client and server with kernel WireGuard over isolated Docker networks and can exercise path loss, NAT changes and session recovery.
+Run `go test -race ./...` after building the frontend, or `go test -race -tags headless ./...` from a clean checkout. The [network resilience suite](tests/network/README.md) runs the client and server with kernel WireGuard over isolated Docker networks and can exercise path loss, NAT changes and session recovery.
