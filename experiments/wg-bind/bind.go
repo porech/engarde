@@ -6,6 +6,7 @@ package wgbind
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
@@ -50,23 +51,53 @@ type validation struct {
 	features                             protocol.Capabilities
 }
 
+// Replicas of one handshake may reach different WireGuard handshake workers
+// simultaneously. Admit only the first byte-identical copy in a short window.
+// Transport packets use WireGuard's normal authenticated replay handling.
+type recentHandshake struct {
+	digest [sha256.Size]byte
+	at     time.Time
+}
+type handshakeHistory struct {
+	mu      sync.Mutex
+	entries [8]recentHandshake
+	next    int
+}
+
+func (h *handshakeHistory) first(p []byte, now time.Time) bool {
+	digest := sha256.Sum256(p)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, e := range h.entries {
+		if digest == e.digest && now.Sub(e.at) < 2*time.Second {
+			return false
+		}
+	}
+	h.entries[h.next] = recentHandshake{digest, now}
+	h.next = (h.next + 1) % len(h.entries)
+	return true
+}
+
 type route struct {
-	named bool
-	id    protocol.PathID
-	end   *endpoint
-	until time.Time
+	history *handshakeHistory
+	named   bool
+	id      protocol.PathID
+	end     *endpoint
+	until   time.Time
 }
 
 type Bind struct {
-	mu         sync.RWMutex
-	links      []*link
-	key        protocol.Key
-	private    ed25519.PrivateKey
-	secret     protocol.Secret
-	groups     map[protocol.Key]map[netip.AddrPort]*route
-	routes     map[netip.AddrPort]*route
-	stop, done chan struct{}
-	pending    []byte // one locally initiated handshake before the first path is ready
+	clientHistory handshakeHistory
+	histories     map[protocol.Key]*handshakeHistory
+	mu            sync.RWMutex
+	links         []*link
+	key           protocol.Key
+	private       ed25519.PrivateKey
+	secret        protocol.Secret
+	groups        map[protocol.Key]map[netip.AddrPort]*route
+	routes        map[netip.AddrPort]*route
+	stop, done    chan struct{}
+	pending       []byte // one locally initiated handshake before the first path is ready
 }
 
 var _ conn.Bind = (*Bind)(nil)
@@ -75,7 +106,7 @@ var _ conn.Bind = (*Bind)(nil)
 // independently routed server IP:port per uplink. An optional @localPort
 // provides a fixed UDP source port for OS policy routing to a shared server IP.
 func New(servers []string) (*Bind, error) {
-	b := &Bind{}
+	b := &Bind{histories: make(map[protocol.Key]*handshakeHistory)}
 	if len(servers) > maxPaths {
 		return nil, fmt.Errorf("more than %d paths", maxPaths)
 	}
@@ -173,6 +204,7 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 			fns = append(fns, b.receiver(l, recv))
 		}
 	}
+	b.histories = make(map[protocol.Key]*handshakeHistory)
 	b.groups = make(map[protocol.Key]map[netip.AddrPort]*route)
 	b.routes = make(map[netip.AddrPort]*route)
 	b.stop = make(chan struct{})
@@ -297,10 +329,18 @@ func (b *Bind) receiver(l *link, recv conn.ReceiveFunc) conn.ReceiveFunc {
 			if protocol.Data(p) {
 				if b.private != nil {
 					if now.Before(l.until) {
+						if p[0] != 4 && !b.clientHistory.first(p, now) {
+							sizes[i] = 0
+							continue
+						}
 						eps[i] = l.end
 						continue
 					}
 				} else if r := b.routes[addr]; r != nil && now.Before(r.until) {
+					if p[0] != 4 && !r.history.first(p, now) {
+						sizes[i] = 0
+						continue
+					}
 					eps[i] = r.end
 					continue
 				}
@@ -384,6 +424,7 @@ func (b *Bind) remove(addr netip.AddrPort, r *route) {
 	delete(b.routes, addr)
 	if len(g) == 0 {
 		delete(b.groups, r.end.key)
+		delete(b.histories, r.end.key)
 	}
 }
 
@@ -427,8 +468,9 @@ func (b *Bind) register(ep *conn.StdNetEndpoint, key protocol.Key, id protocol.P
 	if g == nil {
 		g = make(map[netip.AddrPort]*route)
 		b.groups[key] = g
+		b.histories[key] = new(handshakeHistory)
 	}
-	r := &route{named: named, id: id, end: &endpoint{ep, key}, until: until}
+	r := &route{history: b.histories[key], named: named, id: id, end: &endpoint{ep, key}, until: until}
 	g[addr] = r
 	b.routes[addr] = r
 	return true

@@ -142,3 +142,34 @@ func TestSocketRoundTrip(t *testing.T) {
 		expect(t, clientRx, reply)
 	}
 }
+
+func TestConcurrentHandshakeReplicas(t *testing.T) {
+	h := new(handshakeHistory)
+	now := time.Now()
+	p := make([]byte, 148)
+	p[0] = 1
+	accepted := make(chan bool, 16)
+	var done sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		done.Add(1)
+		go func() { defer done.Done(); accepted <- h.first(p, now) }()
+	}
+	done.Wait()
+	close(accepted)
+	first := 0
+	for ok := range accepted {
+		if ok {
+			first++
+		}
+	}
+	if first != 1 {
+		t.Fatalf("passed %d identical copies", first)
+	}
+	p[24]++
+	if !h.first(p, now) {
+		t.Fatal("different handshake discarded")
+	}
+	if !h.first(p, now.Add(3*time.Second)) {
+		t.Fatal("history did not expire")
+	}
+}

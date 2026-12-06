@@ -10,8 +10,10 @@ The Bind passes complete WireGuard batches to the Go standard-network Bind.
 It sends the same encrypted batch once per validated path, without a relay
 socket, an additional data header, a batching timer or a user-space data
 queue. A single initial handshake can wait for the first path registration.
-WireGuard authenticates and rejects replayed packets. Both copies therefore
-reach the receiving WireGuard implementation. The sender writes to its paths
+The Bind admits the first byte-identical handshake across the validated
+paths of each group. A short per-group history prevents duplicate handshake
+workers from processing the same exchange concurrently. WireGuard itself
+authenticates transport data and rejects duplicate data packets. The sender writes to its paths
 sequentially, so a blocked socket write can delay the next copy.
 
 ## Running
@@ -78,6 +80,7 @@ for round in 1 2 3; do
     python3 -B network/bench.py "$mode" "$round" --wan
   done
 done > wan.jsonl
+python3 -B network/bench.py replica 1 --startup
 python3 -B network/roam.py
 python3 -B network/roam.py --shared
 ~~~
