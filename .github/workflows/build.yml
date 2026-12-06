@@ -27,6 +27,10 @@ jobs:
     - name: Test headless binaries from a clean checkout
       run: go test -race -tags headless ./...
 
+    - name: Test integrated WireGuard device
+      working-directory: experiments/wg-bind
+      run: go test -race ./...
+
     - name: Build Go application
       run: make -j2
 

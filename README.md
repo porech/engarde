@@ -2,6 +2,12 @@
 
 [Official Facebook page](https://www.facebook.com/engarde-Dont-lose-that-packet-110039227317920)
 
+## Choosing a mode
+
+**Managed tunnel (v2)** loads your WireGuard profile, creates the virtual interface and applies addresses, routes, MTU and DNS. Build with `make integrated`, then run `wg-engarde up office.conf` with administrator privileges. Each additional path to a peer can be supplied with `--extra-path`. See the [platform setup and examples](experiments/wg-bind/README.md#managed-profiles).
+
+**UDP relay (v2)** keeps WireGuard under the control of your existing application, kernel or router. Continue using `engarde-client` and `engarde-server` with their YAML files, or invoke them through `wg-engarde relay client` and `wg-engarde relay server`. The instructions below describe this mode.
+
 ## What is engarde?
 engarde is a network utility specifically designed to create a point-to-point tunnel over multiple network (typically Internet) connections, ensuring that the tunnel stays up and healty without a single delay or package loss, as long as at least one of the connections is working.
 

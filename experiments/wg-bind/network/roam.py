@@ -2,6 +2,7 @@
 
 import ipaddress
 import json
+import os
 import re
 import sys
 import time
@@ -10,11 +11,28 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from bench import configure
+from bench import INTEGRATED, configure
 from helpers import IMAGE, address, docker, inside, wait_for
 
 
+def managed_device(node, ip, server_key=None, paths=(), server_ip=""):
+    docker("cp", str(INTEGRATED), node + ":/usr/bin/wg-engarde")
+    # Keep the generated private key within its disposable host.
+    inside(
+        node, "sh", "-ec",
+        'umask 077; { echo "[Interface]"; printf "PrivateKey = "; wg genkey; '
+        'printf "Address = %s/24\\nListenPort = 51820\\n" "$1"; '
+        'if [ -n "$2" ]; then printf "[Peer]\\nPublicKey = %s\\nAllowedIPs = %s/32\\nEndpoint = %s\\n" "$2" "$3" "$4"; fi; } >/tmp/wg0.conf',
+        "sh", ip, server_key or "", server_ip, paths[0] if paths else "",
+    )
+    args = [item for path in paths[1:] for item in ("--extra-path", path)]
+    inside(node, "wg-engarde", "up", *args, "/tmp/wg0.conf")
+    return inside(node, "wg", "show", "wg0", "public-key")
+
+
 def main():
+    managed = "--managed" in sys.argv
+    image = os.environ.get("ENGARDE_TEST_IMAGE", IMAGE)
     shared = "--shared" in sys.argv
     virtual_server = None
     shared_net = "server-" + uuid.uuid4().hex[:8]
@@ -121,7 +139,7 @@ def main():
                     "--cap-add=NET_ADMIN",
                     "--sysctl",
                     "net.ipv4.ip_forward=1",
-                    IMAGE,
+                    image,
                     "sleep",
                     "infinity",
                 )
@@ -137,7 +155,7 @@ def main():
                 shared_net if shared and node == server else a,
                 "--cap-add=NET_ADMIN",
                 "--device=/dev/net/tun",
-                IMAGE,
+                image,
                 "sleep",
                 "infinity",
             )
@@ -189,31 +207,35 @@ def main():
                 "102",
             )
             paths = [virtual_server + ":51820", virtual_server + ":51820@51821"]
-        sk = configure(server, "bind", server_ip)
+        sk = managed_device(server, server_ip) if managed else configure(server, "bind", server_ip)
         for node, ip, destinations in [
             (alice, alice_ip, paths),
             (bob, bob_ip, paths[:1]),
         ]:
-            key = configure(node, "bind", ip, destinations)
+            if managed:
+                key = managed_device(node, ip, sk, destinations, server_ip)
+            else:
+                key = configure(node, "bind", ip, destinations)
+                inside(
+                    node,
+                    "wg",
+                    "set",
+                    "wg0",
+                    "peer",
+                    sk,
+                    "allowed-ips",
+                    server_ip + "/32",
+                    "endpoint",
+                    paths[0],
+                )
             inside(server, "wg", "set", "wg0", "peer", key, "allowed-ips", ip + "/32")
-            inside(
-                node,
-                "wg",
-                "set",
-                "wg0",
-                "peer",
-                sk,
-                "allowed-ips",
-                server_ip + "/32",
-                "endpoint",
-                paths[0],
-            )
             wait_for(
                 lambda node=node: probe(node, server_ip, 1)["received"],
                 "first handshake",
             )
         before = inside(server, "wg", "show", "wg0", "latest-handshakes")
-        pids = [inside(n, "cat", "/tmp/wg.pid") for n in (server, alice, bob)]
+        pid_command = ("pidof", "wg-engarde") if managed else ("cat", "/tmp/wg.pid")
+        pids = [inside(n, *pid_command) for n in (server, alice, bob)]
         capture(alice_ip, [a1, a2])
         capture(bob_ip, [b1])
         moving(
@@ -221,7 +243,7 @@ def main():
             "Alice changes primary IP with second line up",
         )
         capture(alice_ip, [new_a1, a2])
-        # Bob is a different WG peer and now uses the IP and UDP port vacated by Alice.
+        # Bob takes the primary IP vacated by Alice. Foreground clients also reuse its UDP port.
         moving(
             lambda: move(bob, ifbob, b1, a1, p_bob),
             "Bob takes Alice's previous IP on his only line",
@@ -260,7 +282,7 @@ def main():
         assert sorted(before.splitlines()) == sorted(
             inside(server, "wg", "show", "wg0", "latest-handshakes").splitlines()
         )
-        assert pids == [inside(n, "cat", "/tmp/wg.pid") for n in (server, alice, bob)]
+        assert pids == [inside(n, *pid_command) for n in (server, alice, bob)]
         emit(
             test="unchanged WireGuard handshake timestamps and running processes",
             peers=2,

@@ -16,7 +16,61 @@ workers from processing the same exchange concurrently. WireGuard itself
 authenticates transport data and rejects duplicate data packets. The sender writes to its paths
 sequentially, so a blocked socket write can delay the next copy.
 
-## Running
+## Managed profiles
+
+Build with `make integrated` at the repository root. The executable is written to
+`dist/<os>/<arch>/wg-engarde` (with `.exe` on Windows). Use, for example,
+`make integrated-linux-mipsle` for a little-endian MIPS router. The release
+matrix uses Go 1.25.3, which also supports Windows on 32-bit ARM.
+
+On each host use the usual platform WireGuard profile, named for the interface
+(e.g. `office.conf`, up to 15 characters before the extension). The server can
+have several peers with separate keys and AllowedIPs on one interface. Include
+`ListenPort` on a server that accepts incoming connections. On the client keep
+its existing `[Peer] Endpoint` as the primary. For example, on Unix:
+
+~~~sh
+sudo wg-engarde up /etc/wireguard/office.conf
+sudo wg-engarde status /etc/wireguard/office.conf
+sudo wg-engarde down /etc/wireguard/office.conf
+~~~
+
+For two uplinks, start the client with an additional outer address:
+
+~~~sh
+sudo wg-engarde up --extra-path 198.51.100.1:51820 /etc/wireguard/office.conf
+~~~
+
+When the profile has multiple distinct remote endpoints, use
+`--extra-path PRIMARY:PORT=SECONDARY:PORT` to choose the peer. The system must
+route the destinations over the desired WANs. For a shared destination, add
+`@localPort` to the secondary path and configure source-port policy routing.
+The public listener uses `ListenPort`; active outbound paths use independent
+sockets. Supply the extra path options again on the next start. A configured
+link can disappear, roam and return while running. Changes to the configured
+outbound endpoints or path list require a down/up with the updated profile.
+
+| Platform | Setup and profile behavior |
+| --- | --- |
+| Linux | Root, TUN, Bash, `wg` and iproute2. Install a compatible `resolvconf` for `DNS` and nftables or iptables for a default tunnel. Supports IPv4/IPv6, AllowedIPs routes, `Table`, MTU, DNS/search, hooks and `SaveConfig` through the embedded wg-quick scripts. |
+| macOS | Root, a Bash 4+ on the invoking PATH and the `wg` tool. Uses the system utun, BSD routes and networksetup. Install Bash and wireguard-tools (e.g. Homebrew) and ensure sudo can find that Bash and `wg`. The actual device name, such as `utun4`, appears in status. |
+| OpenWrt | The Linux binary for the router architecture, `kmod-tun`, `bash`, `wireguard-tools`, `ip-full`, `coreutils-stat`, and nftables for a default tunnel. DNS/search are registered with netifd for the duration of the tunnel. Configure the interface's firewall zone and forwarding in fw4 as appropriate. Profiles are started by the CLI; there is no LuCI integration or automatic service installation. |
+| Windows | Install the executable and the matching signed `wintun.dll` from [Wintun](https://www.wintun.net/) in the administrator-protected `%ProgramFiles%\Engarde` directory. From an elevated PowerShell run `wg-engarde.exe up C:\VPN\office.conf`, then `status` or `down` with the same profile. Uses a demand-start Windows service, Wintun, native IP configuration and WireGuard for Windows profile semantics (including its script execution policy). After an unclean stop, use `down` to remove a leftover service before restarting. |
+
+The operating-system setup runs during profile lifecycle or network changes.
+WireGuard still performs the handshake and encrypts the data. Use Engarde v2
+at both ends. For an existing externally managed WireGuard tunnel, keep the
+regular relay programs and YAML, or run:
+
+~~~sh
+wg-engarde relay client client.yml
+wg-engarde relay server server.yml
+~~~
+
+Install those relay executables alongside `wg-engarde` or on PATH. The relay
+keeps its existing options and web manager.
+
+## Foreground device with external configuration
 
 Build from this directory with Go 1.23.1 or later.
 
@@ -63,6 +117,12 @@ They do not certify isolation for arbitrary address reuse.
 
 ## Reproducing the tests
 
+Run `network/profile.sh` inside a disposable Linux container or OpenWrt VM with
+TUN, network namespaces and NET_ADMIN. It creates two WAN paths and tests DNS,
+IPv4/IPv6 full-tunnel routing, failover, hooks, status, rollback, SaveConfig and
+Table=off. The corresponding privileged split-tunnel smoke scripts for native
+hosts are `network/profile-darwin.sh` and `network/profile-windows.ps1`.
+
 Use Linux containers with a working TUN device. From this directory, build
 both binaries for the **Docker daemon's** architecture. Both use the upstream
 version pinned in go.mod. The commands below assume an arm64 Docker daemon.
@@ -83,6 +143,7 @@ done > wan.jsonl
 python3 -B network/bench.py replica 1 --startup
 python3 -B network/roam.py
 python3 -B network/roam.py --shared
+python3 -B network/roam.py --managed --shared
 ~~~
 
 The LAN benchmark rotates the three modes and measures idle RTT, one TCP

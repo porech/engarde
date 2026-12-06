@@ -6,7 +6,7 @@ platforms := $(linux_platforms) $(windows_platforms) $(darwin_platforms)
 client_targets := $(addprefix client-,$(platforms))
 server_targets := $(addprefix server-,$(platforms))
 
-all: client server
+all: client server integrated-release
 
 WEBMANAGER ?= 1
 export WEBMANAGER
@@ -51,3 +51,12 @@ server-arm: server-linux-arm server-windows-arm
 server-arm64: server-linux-arm64 server-windows-arm64 server-darwin-arm64
 client: client-i386 client-amd64 client-arm client-arm64
 server: server-i386 server-amd64 server-arm server-arm64
+
+# Integrated WireGuard device. Keep the two relay executables independently usable.
+integrated_targets := $(addprefix integrated-,$(platforms))
+.PHONY: integrated integrated-release $(integrated_targets)
+integrated: integrated-$(shell go env GOOS)-$(patsubst 386,i386,$(shell go env GOARCH))
+integrated-release: $(filter-out integrated-linux-mips%,$(integrated_targets))
+$(platforms): %: integrated-%
+$(integrated_targets):
+	cd experiments/wg-bind && GOOS=$(os) GOARCH=$(arch) CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../dist/$(os)/$(word 3,$(subst -, ,$@))/wg-engarde$(if $(filter windows,$(os)),.exe) ./cmd/wg-engarde

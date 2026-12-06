@@ -1,0 +1,50 @@
+name: Native managed profiles
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'experiments/wg-bind/**'
+      - '.github/workflows/managed-profiles.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v4
+        with:
+          go-version: '1.25.3'
+      - run: brew install bash wireguard-tools
+      - working-directory: experiments/wg-bind
+        run: |
+          go test -race ./...
+          go build -o "$RUNNER_TEMP/wg-engarde" ./cmd/wg-engarde
+          bin="$(brew --prefix)/bin"
+          sudo env PATH="$RUNNER_TEMP:$bin:$PATH" "$bin/bash" network/profile-darwin.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v4
+        with:
+          go-version: '1.25.3'
+      - working-directory: experiments/wg-bind
+        shell: pwsh
+        run: |
+          $dest = New-Item -ItemType Directory -Force "$env:ProgramFiles\Engarde"
+          $archive = Join-Path $env:RUNNER_TEMP 'wintun.zip'
+          Invoke-WebRequest 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') {
+              throw 'Unexpected Wintun archive'
+          }
+          Expand-Archive $archive $env:RUNNER_TEMP
+          Copy-Item "$env:RUNNER_TEMP\wintun\bin\amd64\wintun.dll" $dest.FullName
+          go test ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go build -o "$dest\wg-engarde.exe" ./cmd/wg-engarde
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./network/profile-windows.ps1

@@ -28,6 +28,7 @@ const leaseSeconds = 12
 // address remains available for WireGuard's cookies and diagnostic output.
 // Outbound route selection follows the identity across address changes.
 type endpoint struct {
+	owner *Bind
 	conn.Endpoint
 	key protocol.Key
 }
@@ -35,12 +36,13 @@ type endpoint struct {
 func (*endpoint) ClearSrc() {} // Physical source hints are owned by the path.
 
 type link struct {
-	id        protocol.PathID
-	localPort uint16
-	socket    conn.Bind
-	remote    conn.Endpoint
-	addr      netip.AddrPort
-	end       *endpoint
+	has4, has6 bool
+	id         protocol.PathID
+	localPort  uint16
+	socket     conn.Bind
+	remote     conn.Endpoint
+	addr       netip.AddrPort
+	end        *endpoint
 	validation
 }
 
@@ -153,7 +155,7 @@ func New(servers []string) (*Bind, error) {
 			if err != nil {
 				return nil, err
 			}
-			l.end = &endpoint{l.remote, b.key}
+			l.end = &endpoint{b, l.remote, b.key}
 			b.links = append(b.links, l)
 		}
 	}
@@ -200,7 +202,14 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		if i == 0 {
 			actual = n
 		}
+		l.has4, l.has6 = false, false
 		for _, recv := range r {
+			switch recv.PrettyName() {
+			case "v4":
+				l.has4 = true
+			case "v6":
+				l.has6 = true
+			}
 			fns = append(fns, b.receiver(l, recv))
 		}
 	}
@@ -434,7 +443,7 @@ func (b *Bind) register(ep *conn.StdNetEndpoint, key protocol.Key, id protocol.P
 	if old != nil && old.end.key == key && old.named == named && old.id == id {
 		if until.After(old.until) {
 			old.until = until
-			old.end = &endpoint{ep, key}
+			old.end = &endpoint{b, ep, key}
 		}
 		return true
 	}
@@ -470,7 +479,7 @@ func (b *Bind) register(ep *conn.StdNetEndpoint, key protocol.Key, id protocol.P
 		b.groups[key] = g
 		b.histories[key] = new(handshakeHistory)
 	}
-	r := &route{history: b.histories[key], named: named, id: id, end: &endpoint{ep, key}, until: until}
+	r := &route{history: b.histories[key], named: named, id: id, end: &endpoint{b, ep, key}, until: until}
 	g[addr] = r
 	b.routes[addr] = r
 	return true
