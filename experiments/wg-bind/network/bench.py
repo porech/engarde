@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from helpers import IMAGE, address, docker, inside, wait_for
+from helpers import IMAGE, address, docker, inside, managed_device, wait_for
 
 BIN = Path(os.environ["WG_GO_BIN"])
 INTEGRATED = Path(os.environ["WG_ENGARDE_BIN"])
@@ -170,8 +170,12 @@ def trial(kind, rep, impaired=False, startup_only=False):
             address(s, n) + ":51820"
             for n in ([net, second] if kind == "replica" else [net])
         ]
-        sk = configure(s, kind, "10.241.0.1")
-        ck = configure(c, kind, "10.241.0.2", paths)
+        if kind == "discovery":
+            sk = managed_device(INTEGRATED, s, "10.241.0.1")
+            ck = managed_device(INTEGRATED, c, "10.241.0.2", sk, paths, "10.241.0.1")
+        else:
+            sk = configure(s, kind, "10.241.0.1")
+            ck = configure(c, kind, "10.241.0.2", paths)
         inside(s, "wg", "set", "wg0", "peer", ck, "allowed-ips", "10.241.0.2/32")
         inside(
             c,

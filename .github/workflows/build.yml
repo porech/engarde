@@ -29,7 +29,7 @@ jobs:
 
     - name: Test integrated WireGuard device
       working-directory: experiments/wg-bind
-      run: go test -race ./...
+      run: go test -race -tags headless ./...
 
     - name: Build Go application
       run: make -j2

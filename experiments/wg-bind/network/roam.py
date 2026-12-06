@@ -12,28 +12,16 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from bench import INTEGRATED, configure
-from helpers import IMAGE, address, docker, inside, wait_for
-
-
-def managed_device(node, ip, server_key=None, paths=(), server_ip=""):
-    docker("cp", str(INTEGRATED), node + ":/usr/bin/wg-engarde")
-    # Keep the generated private key within its disposable host.
-    inside(
-        node, "sh", "-ec",
-        'umask 077; { echo "[Interface]"; printf "PrivateKey = "; wg genkey; '
-        'printf "Address = %s/24\\nListenPort = 51820\\n" "$1"; '
-        'if [ -n "$2" ]; then printf "[Peer]\\nPublicKey = %s\\nAllowedIPs = %s/32\\nEndpoint = %s\\n" "$2" "$3" "$4"; fi; } >/tmp/wg0.conf',
-        "sh", ip, server_key or "", server_ip, paths[0] if paths else "",
-    )
-    args = [item for path in paths[1:] for item in ("--extra-path", path)]
-    inside(node, "wg-engarde", "up", *args, "/tmp/wg0.conf")
-    return inside(node, "wg", "show", "wg0", "public-key")
+from helpers import IMAGE, address, docker, inside, managed_device, wait_for
 
 
 def main():
-    managed = "--managed" in sys.argv
+    auto = "--auto" in sys.argv
+    managed = auto or "--managed" in sys.argv
     image = os.environ.get("ENGARDE_TEST_IMAGE", IMAGE)
     shared = "--shared" in sys.argv
+    if auto and not shared:
+        raise ValueError("--auto requires --shared for the common remote endpoint test")
     virtual_server = None
     shared_net = "server-" + uuid.uuid4().hex[:8]
     name = "wg-bind-roam-" + uuid.uuid4().hex[:8]
@@ -97,6 +85,13 @@ def main():
                 "table",
                 table,
             )
+
+            if auto and table != "main":
+                # Keep the second WAN reachable in the normal FIB as well.
+                # Linux loose reverse-path filtering checks that table for
+                # inbound replies even when outbound sockets use an oif rule.
+                inside(node, "ip", "route", "replace", virtual_server + "/32",
+                       "via", gateway, "dev", dev, "onlink", "metric", "200")
 
     def move(node, dev, old, new, prefix):
         inside(node, "ip", "addr", "del", f"{old}/{prefix}", "dev", dev)
@@ -199,21 +194,20 @@ def main():
                 "add",
                 "pref",
                 "102",
-                "ipproto",
-                "udp",
-                "sport",
-                "51821",
+                *(("oif", ifb) if auto else ("ipproto", "udp", "sport", "51821")),
                 "table",
                 "102",
             )
-            paths = [virtual_server + ":51820", virtual_server + ":51820@51821"]
-        sk = managed_device(server, server_ip) if managed else configure(server, "bind", server_ip)
+            paths = [virtual_server + ":51820"]
+            if not auto:
+                paths.append(virtual_server + ":51820@51821")
+        sk = managed_device(INTEGRATED, server, server_ip) if managed else configure(server, "bind", server_ip)
         for node, ip, destinations in [
             (alice, alice_ip, paths),
             (bob, bob_ip, paths[:1]),
         ]:
             if managed:
-                key = managed_device(node, ip, sk, destinations, server_ip)
+                key = managed_device(INTEGRATED, node, ip, sk, destinations, server_ip)
             else:
                 key = configure(node, "bind", ip, destinations)
                 inside(

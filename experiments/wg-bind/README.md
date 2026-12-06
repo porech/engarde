@@ -6,7 +6,7 @@ client's return paths using Engarde v2. Each client generates one ephemeral
 Ed25519 identity on startup and a random 16-byte identifier per uplink.
 WireGuard's private keys stay in the device.
 
-The Bind passes complete WireGuard batches to the Go standard-network Bind.
+The fixed-path Bind uses the Go standard-network Bind. Discovered paths bind UDP sockets to each interface and source address. Linux reads batches directly into WireGuard buffers using epoll; macOS and Windows hand received datagrams to the WireGuard reader.
 It sends the same encrypted batch once per validated path, without a relay
 socket, an additional data header, a batching timer or a user-space data
 queue. A single initial handshake can wait for the first path registration.
@@ -35,20 +35,63 @@ sudo wg-engarde status /etc/wireguard/office.conf
 sudo wg-engarde down /etc/wireguard/office.conf
 ~~~
 
-For two uplinks, start the client with an additional outer address:
+### Automatic uplinks
+
+With a single server address in the WireGuard profile, `up office.conf` opens
+one UDP path per eligible local interface to that peer. The same discovery
+runs independently for each outgoing peer. It follows interface arrivals,
+removals and address changes, up to 16 simultaneous paths per peer. It skips
+loopback, the managed tunnel, down interfaces and link-local addresses. Each
+WAN needs a working route to its destination. On Linux and Windows OS
+notifications trigger a rescan; all platforms also scan once per second.
+During a change to the only usable WAN, data can be lost until it revalidates.
+
+List interface names with `wg-engarde list-interfaces`. Optionally place
+`office.yml` alongside `office.conf`, or use the existing adjacent
+`engarde.yml`. An explicit path takes precedence:
 
 ~~~sh
-sudo wg-engarde up --extra-path 198.51.100.1:51820 /etc/wireguard/office.conf
+sudo wg-engarde up --engarde-config /etc/engarde.yml /etc/wireguard/office.conf
 ~~~
 
-When the profile has multiple distinct remote endpoints, use
-`--extra-path PRIMARY:PORT=SECONDARY:PORT` to choose the peer. The system must
-route the destinations over the desired WANs. For a shared destination, add
-`@localPort` to the secondary path and configure source-port policy routing.
-The public listener uses `ListenPort`; active outbound paths use independent
-sockets. Supply the extra path options again on the next start. A configured
-link can disappear, roam and return while running. Changes to the configured
-outbound endpoints or path list require a down/up with the updated profile.
+The existing YAML keys work on discovered paths:
+
+~~~yaml
+client:
+  excludedInterfaces: [docker0]
+  interfaceLabels: {eth0: Fiber, wwan0: LTE}
+  dstOverrides:
+    - {ifName: wwan0, dstAddr: "198.51.100.1:51820"}
+  webManager:
+    listenAddr: "127.0.0.1:9001"
+~~~
+
+The web manager uses the existing UI and `/api/v1` endpoints. It supports
+descriptions, optional Basic authentication, per-interface state and last
+activity, temporary include/exclude, toggle and reset. The server view lists
+validated client addresses. Linux reads and sends UDP batches without a
+batching timer. Client `writeTimeout` is in milliseconds (default 10,
+negative disables it). For a passive server, YAML `server.listenAddr` can
+select its public bind address and port; `clientTimeout` sets the lease in
+seconds, and `writeTimeout` applies to its UDP writes. Build with
+`WEBMANAGER=0 make integrated` for installations without a web manager.
+
+For migration, the client can keep a WireGuard endpoint pointing at the old
+local relay and use `client.dstAddr` in YAML as the real server address.
+A profile with several distinct peers associates YAML destination overrides
+with the peer matching `client.listenAddr` or `client.dstAddr`.
+Profiles with outgoing endpoints use the client settings. Passive profiles
+use the server settings. The local relay sockets are supplied by the separate
+relay mode when needed.
+
+### Explicit paths
+
+To select fixed paths for a particular peer, use
+`--extra-path [PRIMARY:PORT=]SECONDARY:PORT[@localPort]`. For that peer this
+chooses the explicit list, including its primary endpoint. It is useful for
+manually routed networks or source-port policy routing. Other outgoing peers
+continue to discover their interfaces. The explicit list is supplied at each
+startup; editing the list or the YAML file requires a down/up.
 
 | Platform | Setup and profile behavior |
 | --- | --- |
@@ -120,7 +163,7 @@ They do not certify isolation for arbitrary address reuse.
 Run `network/profile.sh` inside a disposable Linux container or OpenWrt VM with
 TUN, network namespaces and NET_ADMIN. It creates two WAN paths and tests DNS,
 IPv4/IPv6 full-tunnel routing, failover, hooks, status, rollback, SaveConfig and
-Table=off. The corresponding privileged split-tunnel smoke scripts for native
+Table=off. To test hotplug and the web manager, compile `network/testdata/discovery_probe.go` for the guest and run the same script with `DISCOVERY=1 PROBE=/path/to/probe` using a web-enabled binary. The corresponding privileged split-tunnel smoke scripts for native
 hosts are `network/profile-darwin.sh` and `network/profile-windows.ps1`.
 
 Use Linux containers with a working TUN device. From this directory, build
@@ -133,8 +176,10 @@ export WG_ENGARDE_BIN=/tmp/engarde-bench-wg-engarde
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$WG_GO_BIN" golang.zx2c4.com/wireguard
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$WG_ENGARDE_BIN" ./cmd/wg-engarde
 docker build -t engarde-v2-nettest-local ../../tests/network
+make -C ../.. frontend
 go test -race ./...
 python3 -B network/bench.py > lan.jsonl
+python3 -B network/bench.py discovery 1
 for round in 1 2 3; do
   for mode in pure single replica; do
     python3 -B network/bench.py "$mode" "$round" --wan
@@ -144,6 +189,7 @@ python3 -B network/bench.py replica 1 --startup
 python3 -B network/roam.py
 python3 -B network/roam.py --shared
 python3 -B network/roam.py --managed --shared
+python3 -B network/roam.py --auto --shared
 ~~~
 
 The LAN benchmark rotates the three modes and measures idle RTT, one TCP

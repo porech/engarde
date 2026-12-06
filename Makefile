@@ -58,5 +58,5 @@ integrated_targets := $(addprefix integrated-,$(platforms))
 integrated: integrated-$(shell go env GOOS)-$(patsubst 386,i386,$(shell go env GOARCH))
 integrated-release: $(filter-out integrated-linux-mips%,$(integrated_targets))
 $(platforms): %: integrated-%
-$(integrated_targets):
-	cd experiments/wg-bind && GOOS=$(os) GOARCH=$(arch) CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../dist/$(os)/$(word 3,$(subst -, ,$@))/wg-engarde$(if $(filter windows,$(os)),.exe) ./cmd/wg-engarde
+$(integrated_targets): $(frontend_dep)
+	cd experiments/wg-bind && GOOS=$(os) GOARCH=$(arch) CGO_ENABLED=0 go build $(if $(filter 0,$(WEBMANAGER)),-tags=headless) -trimpath -ldflags="-s -w" -o ../../dist/$(os)/$(word 3,$(subst -, ,$@))/wg-engarde$(if $(filter windows,$(os)),.exe) ./cmd/wg-engarde

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/porech/engarde/v2/internal/protocol"
@@ -35,7 +36,15 @@ type endpoint struct {
 
 func (*endpoint) ClearSrc() {} // Physical source hints are owned by the path.
 
+type transmitter interface {
+	Send([][]byte, conn.Endpoint) error
+}
+
 type link struct {
+	opened     time.Time
+	tx         transmitter
+	path       *physical
+	last       atomic.Int64
 	has4, has6 bool
 	id         protocol.PathID
 	localPort  uint16
@@ -81,6 +90,7 @@ func (h *handshakeHistory) first(p []byte, now time.Time) bool {
 }
 
 type route struct {
+	last    atomic.Int64
 	history *handshakeHistory
 	named   bool
 	id      protocol.PathID
@@ -99,6 +109,7 @@ type Bind struct {
 	groups        map[protocol.Key]map[netip.AddrPort]*route
 	routes        map[netip.AddrPort]*route
 	stop, done    chan struct{}
+	lease         uint32
 	pending       []byte // one locally initiated handshake before the first path is ready
 }
 
@@ -108,7 +119,7 @@ var _ conn.Bind = (*Bind)(nil)
 // independently routed server IP:port per uplink. An optional @localPort
 // provides a fixed UDP source port for OS policy routing to a shared server IP.
 func New(servers []string) (*Bind, error) {
-	b := &Bind{histories: make(map[protocol.Key]*handshakeHistory)}
+	b := &Bind{lease: leaseSeconds, histories: make(map[protocol.Key]*handshakeHistory)}
 	if len(servers) > maxPaths {
 		return nil, fmt.Errorf("more than %d paths", maxPaths)
 	}
@@ -158,6 +169,9 @@ func New(servers []string) (*Bind, error) {
 			l.end = &endpoint{b, l.remote, b.key}
 			b.links = append(b.links, l)
 		}
+	}
+	for _, l := range b.links {
+		l.tx = l.socket
 	}
 	return b, nil
 }
@@ -212,6 +226,10 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 			}
 			fns = append(fns, b.receiver(l, recv))
 		}
+		if custom, ok := l.socket.(*configuredListener); ok {
+			l.has4 = custom.addr.IP == nil || custom.addr.IP.To4() != nil
+			l.has6 = !l.has4
+		}
 	}
 	b.histories = make(map[protocol.Key]*handshakeHistory)
 	b.groups = make(map[protocol.Key]map[netip.AddrPort]*route)
@@ -259,7 +277,7 @@ func (b *Bind) SetMark(mark uint32) error {
 func (b *Bind) sendLocked(bufs [][]byte, e *endpoint, now time.Time) (sent, usable bool, err error) {
 	send := func(l *link, d conn.Endpoint) {
 		usable = true
-		if x := l.socket.Send(bufs, d); x != nil {
+		if x := l.tx.Send(bufs, d); x != nil {
 			err = x
 		} else {
 			sent = true
@@ -267,7 +285,7 @@ func (b *Bind) sendLocked(bufs [][]byte, e *endpoint, now time.Time) (sent, usab
 	}
 	if b.private != nil {
 		for _, l := range b.links {
-			if now.Before(l.until) {
+			if now.Before(l.until) && (l.path == nil || !l.path.failed.Load()) {
 				send(l, l.remote)
 			}
 		}
@@ -342,6 +360,9 @@ func (b *Bind) receiver(l *link, recv conn.ReceiveFunc) conn.ReceiveFunc {
 							sizes[i] = 0
 							continue
 						}
+						if l.path != nil {
+							l.last.Store(now.Unix())
+						}
 						eps[i] = l.end
 						continue
 					}
@@ -350,6 +371,7 @@ func (b *Bind) receiver(l *link, recv conn.ReceiveFunc) conn.ReceiveFunc {
 						sizes[i] = 0
 						continue
 					}
+					r.last.Store(now.Unix())
 					eps[i] = r.end
 					continue
 				}
@@ -366,21 +388,21 @@ func (b *Bind) receiver(l *link, recv conn.ReceiveFunc) conn.ReceiveFunc {
 
 func sendControl(l *link, ep conn.Endpoint, p []byte) {
 	if len(p) > 0 {
-		_ = l.socket.Send([][]byte{p}, ep)
+		_ = l.tx.Send([][]byte{p}, ep)
 	}
 }
 
 func (b *Bind) control(l *link, ep *conn.StdNetEndpoint, p []byte, now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.stop == nil {
+	if b.stop == nil || (l.path != nil && l.path.failed.Load()) {
 		return
 	}
 	if b.private == nil {
 		addr := net.UDPAddrFromAddrPort(ep.AddrPort)
 		switch protocol.Kind(p) {
 		case protocol.Hello:
-			sendControl(l, ep, protocol.NewChallenge(b.secret, addr, p, now, leaseSeconds))
+			sendControl(l, ep, protocol.NewChallenge(b.secret, addr, p, now, b.lease))
 		case protocol.Proof:
 			key, until, ok := protocol.Verify(b.secret, addr, p, now)
 			if !ok {
@@ -413,7 +435,7 @@ func (b *Bind) control(l *link, ep *conn.StdNetEndpoint, p []byte, now time.Time
 			l.renew = l.proofTime.Add(l.lease / 2)
 			l.hello, l.proof = nil, nil
 			if b.pending != nil && now.Before(l.until) {
-				if l.socket.Send([][]byte{b.pending}, l.remote) == nil {
+				if l.tx.Send([][]byte{b.pending}, l.remote) == nil {
 					b.pending = nil
 				}
 			}
@@ -489,7 +511,11 @@ func (b *Bind) tick(l *link, now time.Time) {
 	if now.Before(l.renew) || now.Before(l.retry) {
 		return
 	}
-	l.retry = now.Add(time.Second)
+	delay := time.Second
+	if !l.opened.IsZero() && now.Sub(l.opened) < 2*time.Second && l.until.IsZero() {
+		delay = 250 * time.Millisecond
+	}
+	l.retry = now.Add(delay)
 	if l.hello == nil {
 		var err error
 		l.hello, err = protocol.NewPathHello(b.key, l.id)

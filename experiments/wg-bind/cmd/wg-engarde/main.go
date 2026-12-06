@@ -20,6 +20,11 @@ import (
 func run() error {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "-v", "--version":
+			fmt.Println("wg-engarde (protocol v2)")
+			return nil
+		case "list-interfaces":
+			return wgbind.ListInterfaces(os.Stdout)
 		case "relay":
 			return relay(os.Args[2:])
 		case "up", "down", "status":
@@ -57,6 +62,9 @@ func serve(ifname string, b conn.Bind, ready func(string) error) error {
 	if err != nil {
 		t.Close()
 		return err
+	}
+	if p, ok := b.(*wgbind.ProfileBind); ok {
+		p.SetTunnelName(name)
 	}
 	d := device.NewDevice(t, b, device.NewLogger(device.LogLevelError, "wg-engarde: "))
 	defer d.Close()

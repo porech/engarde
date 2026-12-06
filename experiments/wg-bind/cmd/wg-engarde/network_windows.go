@@ -59,7 +59,8 @@ func runWindowsProfile(name string, input windowsProfile, ready func() error, re
 	if err != nil {
 		return err
 	}
-	b, err := wgbind.NewProfile(groups)
+	opts := input.Settings.role(groups)
+	b, err := wgbind.NewManaged(groups, opts)
 	if err != nil {
 		return err
 	}
@@ -70,6 +71,7 @@ func runWindowsProfile(name string, input windowsProfile, ready func() error, re
 	if err != nil {
 		return err
 	}
+	b.SetTunnelName(name)
 	native := t.(*tun.NativeTun)
 	luid := winipcfg.LUID(native.LUID())
 	up := false
@@ -161,6 +163,11 @@ func runWindowsProfile(name string, input windowsProfile, ready func() error, re
 			result = err
 		}
 	}()
+	stop, err := startManager(b, opts.WebManager)
+	if err != nil {
+		return err
+	}
+	defer stop()
 	if err = ready(); err != nil {
 		return err
 	}

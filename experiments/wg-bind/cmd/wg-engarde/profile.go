@@ -121,7 +121,9 @@ func pathGroups(endpoints []string, extra []string) ([][]string, error) {
 func manage(action string, args []string) error {
 	flags := flag.NewFlagSet(action, flag.ContinueOnError)
 	var extra extraPaths
+	var config string
 	if action == "up" {
+		flags.StringVar(&config, "engarde-config", "", "Engarde YAML settings (default: PROFILE.yml or adjacent engarde.yml)")
 		flags.Var(&extra, "extra-path", "additional server IP:port[@localPort] (prefix with PRIMARY= for multiple peers)")
 	}
 	if err := flags.Parse(args); err != nil {
@@ -135,12 +137,20 @@ func manage(action string, args []string) error {
 	if !validName(name) {
 		return errors.New("profile name must be a valid interface name of at most 15 characters")
 	}
-	return managePlatform(action, path, name, extra)
+	if action == "up" {
+		var err error
+		config, err = settingsPath(path, config)
+		if err != nil {
+			return err
+		}
+	}
+	return managePlatform(action, path, name, extra, config)
 }
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `Usage:
-  wg-engarde up [--extra-path [PRIMARY=]HOST:PORT[@localPort]] PROFILE.conf
+  wg-engarde list-interfaces
+  wg-engarde up [--engarde-config FILE.yml] [--extra-path [PRIMARY=]HOST:PORT[@localPort]] PROFILE.conf
   wg-engarde down PROFILE.conf
   wg-engarde status PROFILE.conf
   wg-engarde relay client|server [relay-config.yml]

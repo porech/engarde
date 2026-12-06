@@ -93,7 +93,7 @@ func recordOwner(logical, name string) error {
 	return os.Rename(tmp.Name(), filepath.Join(ownerDir, logical+".owner"))
 }
 
-func managePlatform(action, path, name string, extra extraPaths) error {
+func managePlatform(action, path, name string, extra extraPaths, config string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("run profile commands with administrator privileges (sudo wg-engarde ...)")
 	}
@@ -156,7 +156,7 @@ func managePlatform(action, path, name string, extra extraPaths) error {
 		return err
 	}
 	digest := sha256.Sum256([]byte(name))
-	cmd.Env = append(os.Environ(), fmt.Sprintf("ENGARDE_DNS_NAME=eg%x", digest[:6]), "ENGARDE_EXE="+exe, "ENGARDE_EXTRA_PATHS="+string(opts))
+	cmd.Env = append(os.Environ(), fmt.Sprintf("ENGARDE_DNS_NAME=eg%x", digest[:6]), "ENGARDE_SETTINGS="+config, "ENGARDE_EXE="+exe, "ENGARDE_EXTRA_PATHS="+string(opts))
 	runErr := cmd.Run()
 	// A failing PreDown or SaveConfig leaves the device running for retry.
 	// A failing PostUp or PostDown may already have torn it down.
@@ -177,12 +177,32 @@ func managePlatform(action, path, name string, extra extraPaths) error {
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
+		// The TUN can disappear just before the daemon releases its web listener.
+		// Wait for all daemon defers before allowing an immediate next up.
+		life, err := daemonLock(name)
+		if err != nil {
+			return errors.Join(runErr, err)
+		}
+		defer life.Close()
+		for {
+			err = unix.Flock(int(life.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, unix.EWOULDBLOCK) || time.Now().After(deadline) {
+				return errors.Join(runErr, fmt.Errorf("waiting for %s daemon: %w", name, err))
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 		os.Remove(filepath.Join(ownerDir, name+".owner"))
 		os.Remove(filepath.Join(ownerDir, name+".paths"))
 	}
 	return runErr
 }
 
+func daemonLock(name string) (*os.File, error) {
+	return os.OpenFile(filepath.Join(ownerDir, name+".daemon"), os.O_CREATE|os.O_RDWR, 0600)
+}
 func managedDeviceName(name string) string {
 	data, err := os.ReadFile(filepath.Join(ownerDir, name+".owner"))
 	var info owner
@@ -196,6 +216,11 @@ func managedDeviceName(name string) string {
 // or its keys in argv. fd 3 synchronizes the UAPI listener with wg-quick.
 func internalCommand(args []string) (bool, error) {
 	switch args[0] {
+	case "_save-endpoints":
+		if len(args) != 2 {
+			return true, errors.New("missing profile")
+		}
+		return true, saveEndpoints(args[1], os.Stdin, os.Stdout)
 	case "_resolve":
 		_, err := normalize(os.Stdin, os.Stdout)
 		return true, err
@@ -215,6 +240,13 @@ func internalCommand(args []string) (bool, error) {
 		if err != nil {
 			return true, err
 		}
+		cfg, err := readSettings(os.Getenv("ENGARDE_SETTINGS"))
+		if err != nil {
+			return true, err
+		}
+		if desc := cfg.role(groups).Description; desc != "" {
+			fmt.Fprintln(os.Stderr, desc)
+		}
 		return true, launch(args[1], args[2], groups)
 	case "_serve":
 		if len(args) != 4 || !validName(args[1]) || !validName(args[2]) {
@@ -225,13 +257,43 @@ func internalCommand(args []string) (bool, error) {
 			return true, errors.New("missing startup pipe")
 		}
 		defer ready.Close()
+		life, err := daemonLock(args[1])
+		if err != nil {
+			fmt.Fprintln(ready, err)
+			return true, err
+		}
+		defer life.Close()
+		if err = unix.Flock(int(life.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			fmt.Fprintln(ready, err)
+			return true, err
+		}
 		var groups [][]string
-		err := json.Unmarshal([]byte(args[3]), &groups)
+		err = json.Unmarshal([]byte(args[3]), &groups)
 		if err == nil {
 			var b *wgbind.ProfileBind
-			b, err = wgbind.NewProfile(groups)
+			var cfg settings
+			cfg, err = readSettings(os.Getenv("ENGARDE_SETTINGS"))
+			if err != nil {
+				fmt.Fprintln(ready, err)
+				return true, err
+			}
+			opts := cfg.role(groups)
+			b, err = wgbind.NewManaged(groups, opts)
 			if err == nil {
+				stop, startErr := startManager(b, opts.WebManager)
+				if startErr != nil {
+					fmt.Fprintln(ready, startErr)
+					return true, startErr
+				}
+				defer stop()
 				err = serve(args[2], b, func(actual string) error {
+					var paths strings.Builder
+					for _, addr := range b.OuterAddresses() {
+						fmt.Fprintln(&paths, "path", addr)
+					}
+					if err := os.WriteFile(filepath.Join(ownerDir, args[1]+".paths"), []byte(paths.String()), 0600); err != nil {
+						return err
+					}
 					if err := recordOwner(args[1], actual); err != nil {
 						return err
 					}
@@ -257,16 +319,6 @@ func launch(logical, device string, groups [][]string) error {
 	}
 	data, err := json.Marshal(groups)
 	if err != nil {
-		return err
-	}
-	var endpoints strings.Builder
-	for _, group := range groups {
-		for _, spec := range group {
-			addr, _, _ := strings.Cut(spec, "@")
-			fmt.Fprintln(&endpoints, "path", addr)
-		}
-	}
-	if err = os.WriteFile(filepath.Join(ownerDir, logical+".paths"), []byte(endpoints.String()), 0600); err != nil {
 		return err
 	}
 	r, w, err := os.Pipe()

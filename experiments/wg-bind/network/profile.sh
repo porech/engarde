@@ -35,15 +35,16 @@ ip netns add "$ns"
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 hub_run ip link set lo up
-for spec in "$a $ar 21" "$b $br 22"; do
-	set -- $spec
+add_line() {
 	ip link add "$1" type veth peer name "$2"
 	ip link set "$2" netns "$ns"
 	ip addr add "198.18.$3.2/24" dev "$1"
 	hub_run ip addr add "198.18.$3.1/24" dev "$2"
 	ip link set "$1" up
 	hub_run ip link set "$2" up
-done
+}
+add_line "$a" "$ar" 21
+if [ "${DISCOVERY:-0}" != 1 ]; then add_line "$b" "$br" 22; fi
 for role in client server; do wg genkey > "$tmp/keys/$role"; wg pubkey < "$tmp/keys/$role" > "$tmp/keys/$role.pub"; done
 wg genpsk > "$tmp/keys/psk"
 cat > "$tmp/$hub.conf" <<END
@@ -73,8 +74,60 @@ Endpoint = 198.18.21.1:51820
 PersistentKeepalive = 15
 END
 ip -4 rule add pref 31234 table main suppress_prefixlength 0
+if [ "${DISCOVERY:-0}" = 1 ]; then
+	# Simulate migration from a WG profile pointing at the old local relay.
+	sed -i 's/^Endpoint = .*/Endpoint = 127.0.0.1:59401/' "$tmp/$edge.conf"
+	sed -i 's/^ListenPort = .*/ListenPort = 51819/' "$tmp/$hub.conf"
+	cat > "$tmp/$edge.yml" <<YAML
+client:
+  description: Test discovered uplinks
+  listenAddr: "127.0.0.1:59401"
+  dstAddr: "198.18.21.1:51820"
+  excludedInterfaces: ["eth0"]
+  interfaceLabels: {"$b": "Backup"}
+  dstOverrides:
+    - ifName: "$b"
+      dstAddr: "198.18.22.1:51820"
+  webManager:
+    listenAddr: "127.0.0.1:19382"
+    username: lab
+    password: lab
+YAML
+	cat > "$tmp/$hub.yml" <<YAML
+server:
+  listenAddr: "0.0.0.0:51820"
+  clientTimeout: 4
+  webManager:
+    listenAddr: "127.0.0.1:19383"
+YAML
+fi
 hub_run wg-engarde up "$tmp/$hub.conf"
-wg-engarde up --extra-path 198.18.22.1:51820 "$tmp/$edge.conf"
+if [ "${DISCOVERY:-0}" = 1 ]; then
+	test "$(hub_run wg show "$hub" listen-port)" = 51820
+	wg-engarde up "$tmp/$edge.conf"
+	"$PROBE" wait "$a" active
+	ping -c 1 -W 2 10.77.0.1
+	before=$(wg show "$edge" latest-handshakes)
+	add_line "$b" "$br" 22
+	"$PROBE" wait "$b" active
+	hub_run "$PROBE" server 198.18.22.2
+	"$PROBE" exclude "$b"
+	"$PROBE" wait "$b" excluded
+	hub_run "$PROBE" absent 198.18.22.2
+	"$PROBE" include "$b"
+	"$PROBE" wait "$b" active
+	"$PROBE" swap-exclusion "$b"
+	"$PROBE" wait "$b" excluded
+	"$PROBE" reset-exclusions "$b"
+	"$PROBE" wait "$b" active
+	ip addr del 198.18.22.2/24 dev "$b"
+	ip addr add 198.18.22.9/24 dev "$b"
+	hub_run "$PROBE" server 198.18.22.9
+	hub_run "$PROBE" absent 198.18.22.2
+	test "$before" = "$(wg show "$edge" latest-handshakes)"
+else
+	wg-engarde up --extra-path 198.18.22.1:51820 "$tmp/$edge.conf"
+fi
 test -e "$tmp/$edge-up"
 wg-engarde status "$tmp/$edge.conf" > "$tmp/status"
 grep -q 'MTU: 1350' "$tmp/status"
@@ -113,6 +166,9 @@ if ip -4 rule show | grep -q "lookup $table"; then exit 1; fi
 if ip -6 rule show | grep -q "lookup $table"; then exit 1; fi
 ip -4 rule show | grep -q "^31234:.*suppress_prefixlength 0"
 grep -Eq '^Address = 10\.77\.0\.2/32' "$tmp/$edge.conf"
+if [ "${DISCOVERY:-0}" = 1 ]; then
+	grep -q '^Endpoint = 127.0.0.1:59401$' "$tmp/$edge.conf"
+fi
 grep -q '^DNS = 10.77.0.1' "$tmp/$edge.conf"
 if [ -f /etc/openwrt_release ]; then
 	if grep -q 'nameserver 10.77.0.1' /tmp/resolv.conf.d/resolv.conf.auto; then exit 1; fi

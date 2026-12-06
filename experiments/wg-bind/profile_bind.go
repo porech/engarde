@@ -13,7 +13,9 @@ import (
 // registrations. Each configured remote has its own outbound path group.
 // Device serializes Open, Close and SetMark.
 type ProfileBind struct {
+	port uint16
 	platformRoutes
+	discovery *discovery
 	lifecycle sync.Mutex
 	opened    bool
 	listener  *Bind
@@ -22,11 +24,15 @@ type ProfileBind struct {
 }
 
 func NewProfile(groups [][]string) (*ProfileBind, error) {
+	return newProfile(groups, nil)
+}
+
+func newProfile(groups [][]string, discovery *discovery) (*ProfileBind, error) {
 	listener, err := New(nil)
 	if err != nil {
 		return nil, err
 	}
-	p := &ProfileBind{listener: listener, remotes: make(map[string]conn.Endpoint)}
+	p := &ProfileBind{discovery: discovery, listener: listener, remotes: make(map[string]conn.Endpoint)}
 	for _, group := range groups {
 		if len(group) == 0 {
 			return nil, errors.New("empty path group")
@@ -44,7 +50,12 @@ func NewProfile(groups [][]string) (*ProfileBind, error) {
 			return nil, fmt.Errorf("duplicate primary endpoint %s", primary)
 		}
 		p.remotes[ep.DstToString()] = ep
-		p.outgoing = append(p.outgoing, b)
+		if discovery != nil && len(group) == 1 {
+			b.links = nil
+			discovery.groups = append(discovery.groups, &remoteGroup{bind: b, primary: primary})
+		} else {
+			p.outgoing = append(p.outgoing, b)
+		}
 	}
 	return p, nil
 }
@@ -68,6 +79,15 @@ func (p *ProfileBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		p.closeLocked()
 		return nil, 0, err
 	}
+	if p.discovery != nil && len(p.discovery.groups) > 0 {
+		recv, err := p.discovery.open()
+		if err != nil {
+			p.closeLocked()
+			return nil, 0, err
+		}
+		fns = append(fns, recv)
+	}
+	p.port = actual
 	p.opened = true
 	return fns, actual, nil
 }
@@ -79,6 +99,9 @@ func (p *ProfileBind) Close() error {
 }
 
 func (p *ProfileBind) closeLocked() error {
+	if p.discovery != nil {
+		p.discovery.close()
+	}
 	p.opened = false
 	err := p.listener.Close()
 	for _, b := range p.outgoing {
@@ -88,6 +111,13 @@ func (p *ProfileBind) closeLocked() error {
 }
 
 func (p *ProfileBind) SetMark(mark uint32) error {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
+	if p.discovery != nil {
+		if err := p.discovery.setMark(mark); err != nil {
+			return err
+		}
+	}
 	if err := p.listener.SetMark(mark); err != nil {
 		return err
 	}
@@ -113,4 +143,30 @@ func (p *ProfileBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		return conn.ErrWrongEndpointType
 	}
 	return e.owner.Send(bufs, ep)
+}
+
+// OuterAddresses lists the actual transport destinations needed by the macOS
+// default-route monitor, including YAML overrides resolved by this Bind.
+func (p *ProfileBind) OuterAddresses() []string {
+	var result []string
+	for _, b := range p.outgoing {
+		for _, l := range b.links {
+			result = append(result, l.addr.String())
+		}
+	}
+	if p.discovery != nil {
+		p.discovery.mu.Lock()
+		defer p.discovery.mu.Unlock()
+		for _, g := range p.discovery.groups {
+			if g.destination.addr.IsValid() {
+				result = append(result, g.destination.addr.String())
+			}
+			for _, addr := range g.overrides {
+				if addr.addr.IsValid() {
+					result = append(result, addr.addr.String())
+				}
+			}
+		}
+	}
+	return result
 }

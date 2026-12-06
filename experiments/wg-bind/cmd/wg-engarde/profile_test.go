@@ -2,8 +2,13 @@ package main
 
 import (
 	"bytes"
+	wgbind "github.com/porech/engarde/v2/experiments/wg-bind"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -43,5 +48,65 @@ func TestStatusExcludesSecrets(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "51820") || strings.Contains(out.String(), "private") || strings.Contains(out.String(), "preshared") {
 		t.Fatal("unexpected public status fields")
+	}
+}
+
+func TestSaveKeepsConfiguredDestinations(t *testing.T) {
+	profile := filepath.Join(t.TempDir(), "example.conf")
+	if err := os.WriteFile(profile, []byte("[Peer]\nPublicKey = A\nEndpoint = wg.example:51820\n[Peer]\nPublicKey = B\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	live := "[Peer]\nPublicKey = A\nEndpoint = 192.0.2.1:20\n[Peer]\nPublicKey = B\nEndpoint = 192.0.2.8:22\nAllowedIPs = 10.1.1.1/32\n"
+	if err := saveEndpoints(profile, strings.NewReader(live), &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(out.String(), "Endpoint") != 1 || !strings.Contains(out.String(), "wg.example:51820") || !strings.Contains(out.String(), "10.1.1.1/32") {
+		t.Fatal("learned endpoints must not turn passive peers into active profiles")
+	}
+}
+
+func TestManagerSettingsAndAuth(t *testing.T) {
+	dir := t.TempDir()
+	profile := filepath.Join(dir, "office.conf")
+	fallback := filepath.Join(dir, "engarde.yml")
+	if err := os.WriteFile(fallback, []byte("client:\n  description: portable\n  interfaceLabels: {wan0: Primary}\n  webManager: {username: user, password: sample}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path, err := settingsPath(profile, "")
+	if err != nil || path != fallback {
+		t.Fatal("missing fallback", err)
+	}
+	cfg, err := readSettings(path)
+	if err != nil || cfg.Client.InterfaceLabels["wan0"] != "Primary" {
+		t.Fatal("invalid migration", err)
+	}
+	side := filepath.Join(dir, "office.yml")
+	if err = os.WriteFile(side, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	path, err = settingsPath(profile, "")
+	if err != nil || path != side {
+		t.Fatal("named profile must win")
+	}
+	b, err := wgbind.NewManaged(nil, cfg.Server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := managerHandler(b, cfg.Client.WebManager, http.NotFoundHandler())
+	for _, login := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/get-list", nil)
+		if login {
+			req.SetBasicAuth("user", "sample")
+		}
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, req)
+		if login {
+			if res.Code != 200 || !strings.Contains(res.Body.String(), `"sockets":[]`) {
+				t.Fatal("missing server snapshot")
+			}
+		} else if res.Code != 401 {
+			t.Fatal("expected 401")
+		}
 	}
 }

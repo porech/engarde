@@ -25,8 +25,9 @@ const pipePrefix = `\\.\pipe\ProtectedPrefix\Administrators\Engarde\startup-`
 const startupTimeout = 60 * time.Second
 
 type windowsProfile struct {
-	Profile string
-	Extra   []string
+	Settings settings
+	Profile  string
+	Extra    []string
 }
 
 func serviceName(name string) string { return "Engarde$" + name }
@@ -41,7 +42,7 @@ func internalCommand(args []string) (bool, error) {
 	return true, svc.Run(serviceName(args[1]), tunnelService(args[1]))
 }
 
-func managePlatform(action, path, name string, extra extraPaths) error {
+func managePlatform(action, path, name string, extra extraPaths, config string) error {
 	manager, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("open Service Control Manager as administrator: %w", err)
@@ -73,6 +74,10 @@ func managePlatform(action, path, name string, extra extraPaths) error {
 		}
 		defer s.Close()
 		return removeService(s)
+	}
+	opts, err := readSettings(config)
+	if err != nil {
+		return err
 	}
 	cfg, err := conf.LoadFromPath(path)
 	if err != nil {
@@ -125,7 +130,7 @@ func managePlatform(action, path, name string, extra extraPaths) error {
 		if err == nil {
 			defer c.Close()
 			c.SetDeadline(time.Now().Add(startupTimeout))
-			err = json.NewEncoder(c).Encode(windowsProfile{cfg.ToWgQuick(), extra})
+			err = json.NewEncoder(c).Encode(windowsProfile{opts, cfg.ToWgQuick(), extra})
 			if err == nil {
 				var status string
 				err = json.NewDecoder(c).Decode(&status)
@@ -144,6 +149,16 @@ func managePlatform(action, path, name string, extra extraPaths) error {
 	if err != nil {
 		pipe.Close()
 		return errors.Join(err, removeService(s))
+	}
+	desc := opts.Server.Description
+	for _, p := range cfg.Peers {
+		if !p.Endpoint.IsEmpty() {
+			desc = opts.Client.Description
+			break
+		}
+	}
+	if desc != "" {
+		fmt.Fprintln(os.Stderr, desc)
 	}
 	return nil
 }
