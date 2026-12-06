@@ -138,6 +138,61 @@ func NewHello(key Key) ([]byte, error) {
 	return frame(Hello, appendCapabilities(b, supported)), nil
 }
 
+// PathID identifies one uplink for the lifetime of a client identity. Type 2
+// is an optional TLV. The server echoes it inside the signed path challenge.
+type PathID [16]byte
+
+func NewPathHello(key Key, id PathID) ([]byte, error) {
+	hello, err := NewHello(key)
+	if err != nil {
+		return nil, err
+	}
+	var field [4 + 16]byte
+	binary.BigEndian.PutUint16(field[:], 2)
+	binary.BigEndian.PutUint16(field[2:], 16)
+	copy(field[4:], id[:])
+	return frame(Hello, append(hello[header:], field[:]...)), nil
+}
+
+// pathField accepts an extension block already checked by body.
+func pathField(ext []byte) (field []byte, valid bool) {
+	for len(ext) > 0 {
+		n := 4 + int(binary.BigEndian.Uint16(ext[2:]))
+		if binary.BigEndian.Uint16(ext) == 2 {
+			if field != nil || n != 20 {
+				return nil, false
+			}
+			field = ext[:n]
+		}
+		ext = ext[n:]
+	}
+	return field, true
+}
+
+// ProofPath reads the path ID echoed inside the challenge. Call only after
+// Verify has authenticated the proof and validated its structure.
+func ProofPath(proof []byte) (PathID, bool) {
+	var id PathID
+	const start = header + ed25519.PublicKeySize + ed25519.SignatureSize
+	if len(proof) < start+header {
+		return id, false
+	}
+	end := start + header + int(binary.BigEndian.Uint16(proof[start+6:]))
+	if end > len(proof) {
+		return id, false
+	}
+	b, ok := body(proof[start:end], Challenge, challengeCore)
+	if !ok {
+		return id, false
+	}
+	field, ok := pathField(b[challengeCore:])
+	if !ok || field == nil {
+		return id, false
+	}
+	copy(id[:], field[4:])
+	return id, true
+}
+
 func cookie(secret Secret, addr *net.UDPAddr, key Key, challenge []byte) []byte {
 	h := hmac.New(sha256.New, secret[:])
 	h.Write([]byte("engarde/v2/path-cookie"))
@@ -167,7 +222,11 @@ func NewChallenge(secret Secret, addr *net.UDPAddr, hello []byte, now time.Time,
 	copy(b, digest[:])
 	binary.BigEndian.PutUint64(b[32:], uint64(now.UnixNano()/int64(time.Millisecond)))
 	binary.BigEndian.PutUint32(b[40:], lease)
-	p := frame(Challenge, appendCapabilities(b, offered&supported))
+	field, ok := pathField(h[helloCore:])
+	if !ok {
+		return nil
+	}
+	p := frame(Challenge, append(appendCapabilities(b, offered&supported), field...))
 	if len(p) > len(hello) {
 		return nil
 	}
@@ -186,6 +245,14 @@ func NewProof(priv ed25519.PrivateKey, hello, challenge []byte) ([]byte, time.Du
 	}
 	offered, ok := capabilities(helloBody[helloCore:])
 	if !ok {
+		return nil, 0, 0
+	}
+	offeredPath, valid := pathField(helloBody[helloCore:])
+	if !valid {
+		return nil, 0, 0
+	}
+	echoedPath, valid := pathField(b[challengeCore:])
+	if !valid || (echoedPath != nil && !bytes.Equal(offeredPath, echoedPath)) {
 		return nil, 0, 0
 	}
 	selected, ok := capabilities(b[challengeCore:])

@@ -1,0 +1,102 @@
+# Engarde as a wireguard-go Bind
+
+This experiment runs one WireGuard device per host. The server configures all
+WireGuard peers on that device through the standard UAPI. It learns each
+client's return paths using Engarde v2. Each client generates one ephemeral
+Ed25519 identity on startup and a random 16-byte identifier per uplink.
+WireGuard's private keys stay in the device.
+
+The Bind passes complete WireGuard batches to the Go standard-network Bind.
+It sends the same encrypted batch once per validated path, without a relay
+socket, an additional data header, a batching timer or a user-space data
+queue. A single initial handshake can wait for the first path registration.
+WireGuard authenticates and rejects replayed packets. Both copies therefore
+reach the receiving WireGuard implementation. The sender writes to its paths
+sequentially, so a blocked socket write can delay the next copy.
+
+## Running
+
+Build from this directory with Go 1.23.1 or later.
+
+~~~sh
+go build -o /tmp/wg-engarde ./cmd/wg-engarde
+
+# Server
+/tmp/wg-engarde wg0
+
+# Client with distinct destinations routed over two interfaces
+/tmp/wg-engarde -paths 192.0.2.1:51820,198.51.100.1:51820 wg0
+
+# Client using one public endpoint via two gateways
+/tmp/wg-engarde -paths 192.0.2.1:51820,192.0.2.1:51820@51821 wg0
+~~~
+
+Configure the interface and keys with the ordinary WireGuard tools. Give the
+server a listening port and each peer its own allowed IPs. Configure the
+client's WG peer endpoint as the first numeric server IP and port. The client
+initiates the WireGuard handshake. With a shared destination, configure OS
+policy routing for the second UDP source port. The routed test sets this up
+on Linux. The CLI currently takes its list of uplinks at startup. A configured
+uplink can disappear and return while the tunnel is running.
+
+## Address changes
+
+A fresh signed path proof replaces the previous address of that specific
+uplink. Independent uplinks and clients can use overlapping path identifiers.
+The server rejects older proofs that would move an active path backwards.
+The experimental server accepts ordinary v2 registrations without a path ID
+using their original address-based leases. Leases last 12 seconds and healthy
+clients renew halfway through. A server hint can start validation sooner when
+a data packet arrives from an unknown address.
+
+A validated Engarde identity identifies a group of outer addresses. WireGuard
+authenticates its own peers and remembers the logical endpoint supplied by the
+Bind. The public Bind API does not expose the authenticated WireGuard peer to
+the transport. In particular, if a live IP **and UDP port** are reassigned
+before the server has learned the move, that tuple may still resolve to its
+previous group until revalidation. Packets sent to an obsolete address also
+remain possible before the new proof arrives. The integration experiments
+below cover a previous address explicitly released by a successful move.
+They do not certify isolation for arbitrary address reuse.
+
+## Reproducing the tests
+
+Use Linux containers with a working TUN device. From this directory, build
+both binaries for the **Docker daemon's** architecture. Both use the upstream
+version pinned in go.mod. The commands below assume an arm64 Docker daemon.
+
+~~~sh
+export WG_GO_BIN=/tmp/engarde-bench-wireguard-go
+export WG_ENGARDE_BIN=/tmp/engarde-bench-wg-engarde
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$WG_GO_BIN" golang.zx2c4.com/wireguard
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$WG_ENGARDE_BIN" ./cmd/wg-engarde
+docker build -t engarde-v2-nettest-local ../../tests/network
+go test -race ./...
+python3 -B network/bench.py > lan.jsonl
+for round in 1 2 3; do
+  for mode in pure single replica; do
+    python3 -B network/bench.py "$mode" "$round" --wan
+  done
+done > wan.jsonl
+python3 -B network/roam.py
+python3 -B network/roam.py --shared
+~~~
+
+The LAN benchmark rotates the three modes and measures idle RTT, one TCP
+stream and small UDP payloads in four-second intervals. Each RTT run uses 100
+pings at 25 ms intervals. It reports reply counts alongside percentiles of
+received replies. CPU includes iperf in the VM metric. The process metric
+sums the two WireGuard processes.
+
+The WAN test sends 600 numbered 32-byte UDP echo requests per run at 10 ms
+intervals. Each direction has 2% random loss and 2 ms jitter. The primary
+adds 5 ms one way and the secondary adds 12 ms one way. The returned payload,
+duplicate count, delivery rate and RTT percentiles are checked inside the
+tunnel.
+
+The roaming tests use distinct WireGuard keys, concurrent pings and
+server-initiated bursts targeted at each peer in turn. Packet capture verifies
+the outer address and counts every copy of each targeted burst. Autonomous
+empty WireGuard keepalives are excluded. Both WireGuard handshake timestamps
+and process IDs must survive the changes. The single-public-endpoint variant
+puts two Linux routers between the client and a single-homed server.

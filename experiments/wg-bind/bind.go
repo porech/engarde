@@ -1,0 +1,484 @@
+// Package wgbind attaches Engarde v2 path validation and replication to the
+// wireguard-go transport. WireGuard retains ownership of peer authentication,
+// encryption and replay protection.
+package wgbind
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/porech/engarde/v2/internal/protocol"
+	"golang.zx2c4.com/wireguard/conn"
+)
+
+const maxPaths = 16
+const maxGroups = 256
+const leaseSeconds = 12
+
+// endpoint is retained by WireGuard after authentication. The observed remote
+// address remains available for WireGuard's cookies and diagnostic output.
+// Outbound route selection follows the identity across address changes.
+type endpoint struct {
+	conn.Endpoint
+	key protocol.Key
+}
+
+func (*endpoint) ClearSrc() {} // Physical source hints are owned by the path.
+
+type link struct {
+	id        protocol.PathID
+	localPort uint16
+	socket    conn.Bind
+	remote    conn.Endpoint
+	addr      netip.AddrPort
+	end       *endpoint
+	validation
+}
+
+type validation struct {
+	until, renew, retry, proofTime, hint time.Time
+	hello, proof                         []byte
+	lease                                time.Duration
+	features                             protocol.Capabilities
+}
+
+type route struct {
+	named bool
+	id    protocol.PathID
+	end   *endpoint
+	until time.Time
+}
+
+type Bind struct {
+	mu         sync.RWMutex
+	links      []*link
+	key        protocol.Key
+	private    ed25519.PrivateKey
+	secret     protocol.Secret
+	groups     map[protocol.Key]map[netip.AddrPort]*route
+	routes     map[netip.AddrPort]*route
+	stop, done chan struct{}
+	pending    []byte // one locally initiated handshake before the first path is ready
+}
+
+var _ conn.Bind = (*Bind)(nil)
+
+// New creates a server for an empty list, or a single-server client with one
+// independently routed server IP:port per uplink. An optional @localPort
+// provides a fixed UDP source port for OS policy routing to a shared server IP.
+func New(servers []string) (*Bind, error) {
+	b := &Bind{}
+	if len(servers) > maxPaths {
+		return nil, fmt.Errorf("more than %d paths", maxPaths)
+	}
+	if len(servers) == 0 {
+		if _, err := rand.Read(b.secret[:]); err != nil {
+			return nil, err
+		}
+		b.links = []*link{{socket: conn.NewStdNetBind()}}
+	} else {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		copy(b.key[:], pub)
+		b.private = priv
+		type destination struct {
+			remote    netip.AddrPort
+			localPort uint16
+		}
+		seen := map[destination]bool{}
+		for _, spec := range servers {
+			s, portText, explicit := strings.Cut(spec, "@")
+			addr, err := netip.ParseAddrPort(s)
+			if err != nil {
+				return nil, err
+			}
+			var port uint64
+			if explicit {
+				port, err = strconv.ParseUint(portText, 10, 16)
+				if err != nil || port == 0 {
+					return nil, fmt.Errorf("invalid local UDP port in %q", spec)
+				}
+			}
+			dest := destination{addr, uint16(port)}
+			if seen[dest] {
+				return nil, fmt.Errorf("duplicate path %s", spec)
+			}
+			seen[dest] = true
+			l := &link{socket: conn.NewStdNetBind(), addr: addr, localPort: uint16(port)}
+			if _, err := rand.Read(l.id[:]); err != nil {
+				return nil, err
+			}
+			l.remote, err = l.socket.ParseEndpoint(s)
+			if err != nil {
+				return nil, err
+			}
+			l.end = &endpoint{l.remote, b.key}
+			b.links = append(b.links, l)
+		}
+	}
+	return b, nil
+}
+
+func (b *Bind) BatchSize() int { return b.links[0].socket.BatchSize() }
+func (b *Bind) ParseEndpoint(s string) (conn.Endpoint, error) {
+	addr, err := netip.ParseAddrPort(s)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range b.links {
+		if l.end != nil && addr == l.addr {
+			return l.end, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown Engarde endpoint %s (server learns endpoints from clients)", s)
+}
+
+func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stop != nil {
+		return nil, 0, conn.ErrBindAlreadyOpen
+	}
+	var fns []conn.ReceiveFunc
+	var actual uint16
+	for i, l := range b.links {
+		p := l.localPort
+		if i == 0 && p != 0 && port != 0 && port != p {
+			return nil, 0, fmt.Errorf("first path port %d conflicts with WireGuard listen port %d", p, port)
+		}
+		if i == 0 && p == 0 {
+			p = port
+		}
+		r, n, err := l.socket.Open(p)
+		if err != nil {
+			for _, prev := range b.links[:i] {
+				prev.socket.Close()
+			}
+			return nil, 0, err
+		}
+		if i == 0 {
+			actual = n
+		}
+		for _, recv := range r {
+			fns = append(fns, b.receiver(l, recv))
+		}
+	}
+	b.groups = make(map[protocol.Key]map[netip.AddrPort]*route)
+	b.routes = make(map[netip.AddrPort]*route)
+	b.stop = make(chan struct{})
+	b.done = make(chan struct{})
+	go b.maintain(b.stop, b.done)
+	return fns, actual, nil
+}
+
+// WireGuard serializes Open, Close and SetMark.
+func (b *Bind) Close() error {
+	b.mu.Lock()
+	stop, done := b.stop, b.done
+	if stop == nil {
+		b.mu.Unlock()
+		return nil
+	}
+	close(stop)
+	b.stop = nil
+	b.pending = nil
+	b.mu.Unlock()
+	var err error
+	for _, l := range b.links {
+		err = errors.Join(err, l.socket.Close())
+	}
+	<-done
+	b.mu.Lock()
+	for _, l := range b.links {
+		l.validation = validation{}
+	}
+	b.mu.Unlock()
+	return err
+}
+
+func (b *Bind) SetMark(mark uint32) error {
+	for _, l := range b.links {
+		if err := l.socket.SetMark(mark); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *Bind) sendLocked(bufs [][]byte, e *endpoint, now time.Time) (sent, usable bool, err error) {
+	send := func(l *link, d conn.Endpoint) {
+		usable = true
+		if x := l.socket.Send(bufs, d); x != nil {
+			err = x
+		} else {
+			sent = true
+		}
+	}
+	if b.private != nil {
+		for _, l := range b.links {
+			if now.Before(l.until) {
+				send(l, l.remote)
+			}
+		}
+	} else {
+		for _, r := range b.groups[e.key] {
+			if now.Before(r.until) {
+				send(b.links[0], r.end.Endpoint)
+			}
+		}
+	}
+	return
+}
+
+func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	e, ok := ep.(*endpoint)
+	if !ok {
+		return conn.ErrWrongEndpointType
+	}
+	b.mu.RLock()
+	if b.stop == nil {
+		b.mu.RUnlock()
+		return net.ErrClosed
+	}
+	sent, usable, err := b.sendLocked(bufs, e, time.Now())
+	b.mu.RUnlock()
+	if sent {
+		return nil
+	}
+	if usable {
+		return err
+	}
+	// Keep only the initial WG initiation during registration. Never queue data.
+	if b.private != nil && len(bufs) == 1 && len(bufs[0]) == 148 && bufs[0][0] == 1 {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.stop == nil {
+			return net.ErrClosed
+		}
+		if sent, usable, err = b.sendLocked(bufs, e, time.Now()); sent {
+			return nil
+		} else if usable {
+			return err
+		}
+		b.pending = append(b.pending[:0], bufs[0]...)
+	}
+	return nil
+}
+
+func (b *Bind) receiver(l *link, recv conn.ReceiveFunc) conn.ReceiveFunc {
+	return func(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+		n, err := recv(bufs, sizes, eps)
+		if err != nil {
+			return n, err
+		}
+		now := time.Now()
+		b.mu.RLock()
+		for i := 0; i < n; i++ {
+			if sizes[i] == 0 {
+				continue
+			}
+			p := bufs[i][:sizes[i]]
+			physical := eps[i].(*conn.StdNetEndpoint)
+			addr := physical.AddrPort
+			if b.private != nil && addr != l.addr {
+				sizes[i] = 0
+				continue
+			}
+			if protocol.Data(p) {
+				if b.private != nil {
+					if now.Before(l.until) {
+						eps[i] = l.end
+						continue
+					}
+				} else if r := b.routes[addr]; r != nil && now.Before(r.until) {
+					eps[i] = r.end
+					continue
+				}
+			}
+			sizes[i] = 0
+			b.mu.RUnlock()
+			b.control(l, physical, p, now)
+			b.mu.RLock()
+		}
+		b.mu.RUnlock()
+		return n, nil
+	}
+}
+
+func sendControl(l *link, ep conn.Endpoint, p []byte) {
+	if len(p) > 0 {
+		_ = l.socket.Send([][]byte{p}, ep)
+	}
+}
+
+func (b *Bind) control(l *link, ep *conn.StdNetEndpoint, p []byte, now time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stop == nil {
+		return
+	}
+	if b.private == nil {
+		addr := net.UDPAddrFromAddrPort(ep.AddrPort)
+		switch protocol.Kind(p) {
+		case protocol.Hello:
+			sendControl(l, ep, protocol.NewChallenge(b.secret, addr, p, now, leaseSeconds))
+		case protocol.Proof:
+			key, until, ok := protocol.Verify(b.secret, addr, p, now)
+			if !ok {
+				return
+			}
+			id, known := protocol.ProofPath(p)
+			if b.register(ep, key, id, known, until) {
+				sendControl(l, ep, protocol.NewReady(p))
+			}
+		default:
+			if protocol.Data(p) {
+				sendControl(l, ep, protocol.NewRevalidate())
+			}
+		}
+		return
+	}
+	switch protocol.Kind(p) {
+	case protocol.Challenge:
+		if l.proof != nil {
+			return
+		}
+		proof, lease, features := protocol.NewProof(b.private, l.hello, p)
+		if proof != nil {
+			l.proof, l.lease, l.features, l.proofTime = proof, lease, features, now
+			sendControl(l, l.remote, proof)
+		}
+	case protocol.Ready:
+		if protocol.AcceptReady(p, l.proof) {
+			l.until = l.proofTime.Add(l.lease)
+			l.renew = l.proofTime.Add(l.lease / 2)
+			l.hello, l.proof = nil, nil
+			if b.pending != nil && now.Before(l.until) {
+				if l.socket.Send([][]byte{b.pending}, l.remote) == nil {
+					b.pending = nil
+				}
+			}
+		}
+	case protocol.Revalidate:
+		if l.features&protocol.FastRevalidation != 0 && protocol.IsRevalidate(p) && l.hello == nil && !now.Before(l.hint) {
+			l.renew, l.retry = time.Time{}, time.Time{}
+			l.hint = now.Add(time.Second)
+			b.tick(l, now)
+		}
+	}
+}
+
+func (b *Bind) remove(addr netip.AddrPort, r *route) {
+	g := b.groups[r.end.key]
+	delete(g, addr)
+	delete(b.routes, addr)
+	if len(g) == 0 {
+		delete(b.groups, r.end.key)
+	}
+}
+
+func (b *Bind) register(ep *conn.StdNetEndpoint, key protocol.Key, id protocol.PathID, named bool, until time.Time) bool {
+	addr := ep.AddrPort
+	old := b.routes[addr]
+	if old != nil && old.end.key == key && old.named == named && old.id == id {
+		if until.After(old.until) {
+			old.until = until
+			old.end = &endpoint{ep, key}
+		}
+		return true
+	}
+	if old != nil && !until.After(old.until) {
+		return false
+	}
+	g := b.groups[key]
+	var previous *route
+	for _, r := range g {
+		if named && r.named && r.id == id {
+			previous = r
+			break
+		}
+	}
+	if previous != nil && !until.After(previous.until) {
+		return false
+	}
+	if len(g) >= maxPaths && previous == nil && (old == nil || old.end.key != key) {
+		return false
+	}
+	if g == nil && len(b.groups) >= maxGroups && (old == nil || len(b.groups[old.end.key]) > 1) {
+		return false
+	}
+	if previous != nil {
+		b.remove(previous.end.Endpoint.(*conn.StdNetEndpoint).AddrPort, previous)
+	}
+	if old != nil {
+		b.remove(addr, old)
+	}
+	g = b.groups[key]
+	if g == nil {
+		g = make(map[netip.AddrPort]*route)
+		b.groups[key] = g
+	}
+	r := &route{named: named, id: id, end: &endpoint{ep, key}, until: until}
+	g[addr] = r
+	b.routes[addr] = r
+	return true
+}
+
+func (b *Bind) tick(l *link, now time.Time) {
+	if now.Before(l.renew) || now.Before(l.retry) {
+		return
+	}
+	l.retry = now.Add(time.Second)
+	if l.hello == nil {
+		var err error
+		l.hello, err = protocol.NewPathHello(b.key, l.id)
+		if err != nil {
+			return
+		}
+	}
+	if l.proof != nil && now.Sub(l.proofTime) < protocol.CookieLifetime && now.Sub(l.proofTime) < l.lease/2 {
+		sendControl(l, l.remote, l.proof)
+		return
+	}
+	l.proof = nil
+	sendControl(l, l.remote, l.hello)
+}
+
+func (b *Bind) maintain(stop, done chan struct{}) {
+	defer close(done)
+	timer := time.NewTicker(250 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		b.mu.Lock()
+		now := time.Now()
+		if b.stop != nil {
+			if b.private != nil {
+				for _, l := range b.links {
+					b.tick(l, now)
+				}
+			} else {
+				for a, r := range b.routes {
+					if !now.Before(r.until) {
+						b.remove(a, r)
+					}
+				}
+			}
+		}
+		b.mu.Unlock()
+		select {
+		case <-stop:
+			return
+		case <-timer.C:
+		}
+	}
+}

@@ -154,3 +154,28 @@ func TestIndependentWireVector(t *testing.T) {
 		t.Fatalf("wire vector changed: %x", got)
 	}
 }
+
+func TestPathIDNegotiation(t *testing.T) {
+	priv, key := material()
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8123}
+	var secret Secret
+	id := PathID{7, 9}
+	h, err := NewPathHello(key, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	c := NewChallenge(secret, addr, h, now, 12)
+	p, _, _ := NewProof(priv, h, c)
+	if _, _, ok := Verify(secret, addr, p, now); !ok {
+		t.Fatal("path proof rejected")
+	}
+	if got, ok := ProofPath(p); !ok || got != id {
+		t.Fatal("signed path ID missing")
+	}
+	wrong := append([]byte(nil), c...)
+	wrong[len(wrong)-1] ^= 1
+	if proof, _, _ := NewProof(priv, h, wrong); proof != nil {
+		t.Fatal("accepted a different echoed path ID")
+	}
+}

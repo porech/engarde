@@ -31,6 +31,8 @@ For example, the complete baseline REVALIDATE datagram is `45 4e 47 44 02 05 00 
 
 TLV 0 is padding. Senders fill it with zeros and receivers ignore its value. TLV 1 in HELLO and CHALLENGE is a capabilities bitmap, exactly eight bytes and at most one occurrence. Missing means zero. The client offers bits, the server selects the intersection with its supported set, and the client rejects any unoffered selection. Bit 0 allows the client to act on an early REVALIDATE hint. The baseline works through periodic renewal. Remaining bits are unassigned.
 
+The wireguard-go Bind experiment uses optional TLV 2 for a 16-byte client-generated path identifier. HELLO offers it and CHALLENGE echoes it. The field occurs at most once in each message. The cookie and client signature cover the echo. A verified proof lets the server replace the old tuple for the same client identity and path ID while keeping the other paths. Without an echo, address-based leases apply. The experiment adds no fields to WireGuard data packets.
+
 Use a new optional TLV for advisory metadata. A feature that changes behavior needs explicit agreement in HELLO and CHALLENGE before use. Assign another capability bit or a new negotiation TLV when the bitmap fills. Put parameters requiring integrity in these two messages, which are bound into the cookie and signature. Future extensions to READY or REVALIDATE must treat their contents as unauthenticated hints. Reserve a new major for incompatible changes to the baseline. Keep major, message and extension assignments stable and retain older decoders when supporting older majors. The legacy, unversioned protocol has no fallback.
 
 ## Path validation and forwarding
