@@ -1,5 +1,7 @@
 # engarde - Don't lose that packet!
 
+> **Engarde v2 is in development.** For new installations, we recommend starting with the [v2 branch and its setup guide](https://github.com/porech/engarde/tree/v2). This branch documents v1. We plan to make v2 the default branch under the name `main` and keep the current `master` as `v1`.
+
 [Official Facebook page](https://www.facebook.com/engarde-Dont-lose-that-packet-110039227317920)
 
 ## What is engarde?
