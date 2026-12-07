@@ -4,6 +4,8 @@ We built Engarde to get live audio back to a radio studio. A 64 kbit/s Opus stre
 
 **Engarde v2 is in development and is the recommended starting point for new installations.** We plan to make it the default branch under the name `main` and preserve today's `master` as `v1`. [Using v1? Read its guide here.](https://github.com/porech/engarde/tree/master)
 
+**Compatibility:** Engarde v2 is incompatible with Engarde v1. The Engarde client and server must both run v1 or both run v2. Mixed v1/v2 deployments are unsupported, including during upgrades. Upgrade both ends together. A standard WireGuard peer can still connect to a v2 managed profile over a single path.
+
 ## How does it work?
 
 Imagine the laptop has Wi-Fi and LTE, and the studio has a single public UDP port. When the laptop sends an audio packet into the tunnel, WireGuard encrypts it once. Engarde sends that encrypted packet over each validated uplink. WireGuard at the studio accepts the first valid copy and discards duplicates. The studio sends replies back over the paths registered for that laptop. The audio application sees one ordinary tunnel in both directions.
