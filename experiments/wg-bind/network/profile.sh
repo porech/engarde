@@ -106,7 +106,12 @@ if [ "${DISCOVERY:-0}" = 1 ]; then
 	test "$(hub_run wg show "$hub" listen-port)" = 51820
 	wg-engarde up "$tmp/$edge.conf"
 	"$PROBE" wait "$a" active
-	ping -c 1 -W 2 10.77.0.1
+	# A validated uplink can precede the first authenticated WireGuard handshake.
+	for attempt in 1 2 3 4 5; do
+		ping -c 1 -W 2 10.77.0.1 && break
+		[ "$attempt" -lt 5 ] || exit 1
+	done
+	wg show "$edge" latest-handshakes | awk '$2 > 0 { ready=1 } END { exit !ready }'
 	before=$(wg show "$edge" latest-handshakes)
 	add_line "$b" "$br" 22
 	"$PROBE" wait "$b" active

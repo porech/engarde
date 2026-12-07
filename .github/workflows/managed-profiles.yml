@@ -60,6 +60,12 @@ jobs:
         with:
           node-version: '22.21.0'
       - run: make frontend
+      - name: Allow wg to configure userspace devices on Ubuntu
+        run: |
+          if [[ -f /etc/apparmor.d/wg ]]; then
+            echo 'owner /run/wireguard/*.sock rw,' | sudo tee -a /etc/apparmor.d/local/wg
+            sudo apparmor_parser -r /etc/apparmor.d/wg
+          fi
       - working-directory: experiments/wg-bind
         run: |
           go test -race ./...

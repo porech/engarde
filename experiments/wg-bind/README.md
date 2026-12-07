@@ -132,6 +132,13 @@ startup; editing the list or the YAML file requires a down/up.
 | OpenWrt | The Linux binary for the router architecture, `kmod-tun`, `bash`, `wireguard-tools`, `ip-full`, `coreutils-stat`, and nftables for a default tunnel. DNS/search are registered with netifd for the duration of the tunnel. Configure the interface's firewall zone and forwarding in fw4 as appropriate. Profiles are started by the CLI; there is no LuCI integration or automatic service installation. |
 | Windows | Install the executable and the matching signed `wintun.dll` from [Wintun](https://www.wintun.net/) in the administrator-protected `%ProgramFiles%\Engarde` directory. From an elevated PowerShell run `wg-engarde.exe up C:\VPN\office.conf`, then `status` or `down` with the same profile. Uses a demand-start Windows service, Wintun, native IP configuration and WireGuard for Windows profile semantics (including its script execution policy). After an unclean stop, use `down` to remove a leftover service before restarting. |
 
+On Ubuntu hosts that enforce an AppArmor profile for `wg`, look for a
+denied connection to `/run/wireguard/<interface>.sock` if `wg addconf`
+reports “Permission denied”. Allow the root-owned control socket of your
+interface in `/etc/apparmor.d/local/wg` (for example
+`owner /run/wireguard/office.sock rw,`) and reload the profile with
+`sudo apparmor_parser -r /etc/apparmor.d/wg`. [Ubuntu AppArmor guide](https://ubuntu.com/server/docs/how-to/security/apparmor/)
+
 The operating-system setup runs during profile lifecycle or network changes.
 WireGuard still performs the handshake and encrypts the data. Use current Engarde v2 at both ends for bidirectional redundancy. For an existing externally managed WireGuard tunnel, keep the
 regular relay programs and YAML, or run:
