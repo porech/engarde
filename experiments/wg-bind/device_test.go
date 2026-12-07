@@ -120,44 +120,46 @@ func TestManagedIncomingAndOutgoingPeers(t *testing.T) {
 		}
 		return deviceOnBind(t, ip, b)
 	}
-	endpoint := func(peer testDevice) string {
-		t.Helper()
-		state, err := peer.device.IpcGet()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, line := range strings.Split(state, "\n") {
-			if port, ok := strings.CutPrefix(line, "listen_port="); ok {
-				return "127.0.0.1:" + port
-			}
-		}
-		t.Fatal("no listen port")
-		return ""
-	}
-	connect := func(src, dst testDevice, remote string) {
-		t.Helper()
-		cfg := fmt.Sprintf("public_key=%x\nallowed_ip=%s/32\n", dst.public, dst.ip)
-		if remote != "" {
-			cfg += "endpoint=" + remote + "\n"
-		}
-		if err := src.device.IpcSet(cfg); err != nil {
-			t.Fatal(err)
-		}
-	}
 	a := newManaged("10.13.0.2", nil)
 	b := newManaged("10.13.0.3", nil)
-	hub := newManaged("10.13.0.1", [][]string{{endpoint(a)}, {endpoint(b)}})
-	incoming := newManaged("10.13.0.4", [][]string{{endpoint(hub)}})
-	for _, peer := range []testDevice{a, b} {
-		connect(peer, hub, "")
-		connect(hub, peer, endpoint(peer))
+	stock := deviceOnBind(t, "10.13.0.5", conn.NewStdNetBind())
+	hub := newManaged("10.13.0.1", [][]string{{deviceEndpoint(t, a)}, {deviceEndpoint(t, b)}, {deviceEndpoint(t, stock)}})
+	incoming := newManaged("10.13.0.4", [][]string{{deviceEndpoint(t, hub)}})
+	for _, peer := range []testDevice{a, b, stock} {
+		connectDevices(t, peer, hub, "")
+		connectDevices(t, hub, peer, deviceEndpoint(t, peer))
 		transit(t, hub, peer)
 	}
-	connect(hub, incoming, "")
-	connect(incoming, hub, endpoint(hub))
+	connectDevices(t, hub, incoming, "")
+	connectDevices(t, incoming, hub, deviceEndpoint(t, hub))
 	transit(t, incoming, hub)
-	for _, peer := range []testDevice{a, b, incoming} {
+	for _, peer := range []testDevice{a, b, stock, incoming} {
 		transit(t, hub, peer)
 		transit(t, peer, hub)
+	}
+}
+
+func deviceEndpoint(t *testing.T, peer testDevice) string {
+	t.Helper()
+	state, err := peer.device.IpcGet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(state, "\n") {
+		if port, ok := strings.CutPrefix(line, "listen_port="); ok {
+			return "127.0.0.1:" + port
+		}
+	}
+	t.Fatal("no listen port")
+	return ""
+}
+func connectDevices(t *testing.T, src, dst testDevice, remote string) {
+	t.Helper()
+	cfg := fmt.Sprintf("public_key=%x\nallowed_ip=%s/32\n", dst.public, dst.ip)
+	if remote != "" {
+		cfg += "endpoint=" + remote + "\n"
+	}
+	if err := src.device.IpcSet(cfg); err != nil {
+		t.Fatal(err)
 	}
 }

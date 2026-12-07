@@ -16,10 +16,11 @@ from helpers import IMAGE, address, docker, inside, managed_device, wait_for
 
 
 def main():
-    auto = "--auto" in sys.argv
+    mixed = "--mixed" in sys.argv
+    auto = mixed or "--auto" in sys.argv
     managed = auto or "--managed" in sys.argv
     image = os.environ.get("ENGARDE_TEST_IMAGE", IMAGE)
-    shared = "--shared" in sys.argv
+    shared = mixed or "--shared" in sys.argv
     if auto and not shared:
         raise ValueError("--auto requires --shared for the common remote endpoint test")
     virtual_server = None
@@ -50,18 +51,36 @@ def main():
         missing = sorted(set(range(count)) - set(replies))
         return {"sent": count, "received": len(replies), "missing": missing}
 
-    def capture(target, expected):
+    def sample(target, count, duration):
         inside(server, "rm", "-f", "/tmp/capture.ready")
         with ThreadPoolExecutor(1) as pool:
-            result = pool.submit(inside, server, "python3", "/tmp/capture.py", "1.5")
+            result = pool.submit(inside, server, "python3", "/tmp/capture.py",
+                                 str(duration), *(["--mixed"] if mixed else []))
             wait_for(
                 lambda: inside(
                     server, "sh", "-c", "test -e /tmp/capture.ready && echo ok"
                 ),
                 "capture",
             )
-            assert probe(server, target, 24)["received"] == 24
-            destinations = json.loads(result.result())
+            assert probe(server, target, count)["received"] == count
+            return json.loads(result.result())
+
+    def capture(target, expected, wait_for_paths=False):
+        marker = "e2" if target == alice_ip else "00"
+        def uplink_counts(count):
+            return {f"{ip}/{marker}": count for ip in expected}
+
+        if mixed and wait_for_paths:
+            # WireGuard can already exchange native packets while the new
+            # server answers Alice's first (or retried) registration.
+            wait_for(lambda: sample(target, 3, 0.6)["up"] == uplink_counts(3),
+                     "negotiation on all reachable uplinks")
+        destinations = sample(target, 24, 1.5)
+        if mixed:
+            uplinks = destinations["up"]
+            assert uplinks == uplink_counts(24), uplinks
+            emit(test="uplink copies and framing", inner=target, outer=uplinks)
+            destinations = destinations["down"]
         assert set(destinations) == set(expected), (destinations, expected)
         assert all(n == 24 for n in destinations.values()), destinations
         emit(test="downlink destinations", inner=target, outer=destinations)
@@ -202,14 +221,18 @@ def main():
             if not auto:
                 paths.append(virtual_server + ":51820@51821")
         sk = managed_device(INTEGRATED, server, server_ip) if managed else configure(server, "bind", server_ip)
+        if mixed:
+            # Provision both peer keys in the same profile before the real run.
+            inside(server, "wg-engarde", "down", "/tmp/wg0.conf")
         for node, ip, destinations in [
             (alice, alice_ip, paths),
             (bob, bob_ip, paths[:1]),
         ]:
-            if managed:
+            stock = mixed and node == bob
+            if managed and not stock:
                 key = managed_device(INTEGRATED, node, ip, sk, destinations, server_ip)
             else:
-                key = configure(node, "bind", ip, destinations)
+                key = configure(node, "pure" if stock else "bind", ip, destinations)
                 inside(
                     node,
                     "wg",
@@ -222,15 +245,25 @@ def main():
                     "endpoint",
                     paths[0],
                 )
-            inside(server, "wg", "set", "wg0", "peer", key, "allowed-ips", ip + "/32")
+            if mixed:
+                inside(server, "sh", "-ec",
+                       'printf "\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/32\n" "$1" "$2" >>/tmp/wg0.conf; '
+                       'if [ -n "$3" ]; then printf "Endpoint = %s\n" "$3" >>/tmp/wg0.conf; fi',
+                       "sh", key, ip, b1 + ":51820" if stock else "")
+            else:
+                inside(server, "wg", "set", "wg0", "peer", key, "allowed-ips", ip + "/32")
+        if mixed:
+            inside(server, "wg-engarde", "up", "/tmp/wg0.conf")
+            inside(server, "sh", "-ec", "pidof wg-engarde >/tmp/wg.pid")
+        for node in (alice, bob):
             wait_for(
                 lambda node=node: probe(node, server_ip, 1)["received"],
                 "first handshake",
             )
         before = inside(server, "wg", "show", "wg0", "latest-handshakes")
-        pid_command = ("pidof", "wg-engarde") if managed else ("cat", "/tmp/wg.pid")
+        pid_command = ("sh", "-ec", 'pid=$(cat /tmp/wg.pid); kill -0 "$pid"; echo "$pid"')
         pids = [inside(n, *pid_command) for n in (server, alice, bob)]
-        capture(alice_ip, [a1, a2])
+        capture(alice_ip, [a1, a2], wait_for_paths=True)
         capture(bob_ip, [b1])
         moving(
             lambda: move(alice, ifa, a1, new_a1, pa),

@@ -59,7 +59,8 @@ type validation struct {
 	until, renew, retry, proofTime, hint time.Time
 	hello, proof                         []byte
 	lease                                time.Duration
-	features                             protocol.Capabilities
+	features, pendingFeatures            protocol.Capabilities
+	probeDelay                           time.Duration
 }
 
 // Replicas of one handshake may reach different WireGuard handshake workers
@@ -99,6 +100,11 @@ type route struct {
 }
 
 type Bind struct {
+	// Only profile listeners share their port with native WireGuard. Outbound
+	// profile groups have a direct destination on that socket for native peers.
+	mixedRemotes  map[netip.AddrPort]*endpoint
+	native        *nativePeer
+	lastReady     time.Time
 	clientHistory handshakeHistory
 	histories     map[protocol.Key]*handshakeHistory
 	mu            sync.RWMutex
@@ -274,25 +280,49 @@ func (b *Bind) SetMark(mark uint32) error {
 	return nil
 }
 
+// Only uplinks need a wire discriminator. Downlinks arrive on the path socket
+// that sent the proof. WireGuard owns each batch exclusively during Send.
+func sendUplink(l *link, bufs [][]byte) error {
+	if l.features&protocol.MarkedUplinks != 0 {
+		for _, p := range bufs {
+			if !protocol.Data(p) {
+				return errors.New("invalid WireGuard uplink")
+			}
+		}
+		for _, p := range bufs {
+			p[3] = protocol.UplinkMarker
+		}
+		defer func() {
+			for _, p := range bufs {
+				p[3] = 0
+			}
+		}()
+	}
+	return l.tx.Send(bufs, l.remote)
+}
+
 func (b *Bind) sendLocked(bufs [][]byte, e *endpoint, now time.Time) (sent, usable bool, err error) {
-	send := func(l *link, d conn.Endpoint) {
+	record := func(x error) {
 		usable = true
-		if x := l.tx.Send(bufs, d); x != nil {
+		if x != nil {
 			err = x
 		} else {
 			sent = true
 		}
 	}
 	if b.private != nil {
+		if b.native != nil && b.lastReady.IsZero() {
+			return
+		}
 		for _, l := range b.links {
 			if now.Before(l.until) && (l.path == nil || !l.path.failed.Load()) {
-				send(l, l.remote)
+				record(sendUplink(l, bufs))
 			}
 		}
 	} else {
 		for _, r := range b.groups[e.key] {
 			if now.Before(r.until) {
-				send(b.links[0], r.end.Endpoint)
+				record(b.links[0].tx.Send(bufs, r.end.Endpoint))
 			}
 		}
 	}
@@ -304,12 +334,21 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	if !ok {
 		return conn.ErrWrongEndpointType
 	}
+
 	b.mu.RLock()
 	if b.stop == nil {
 		b.mu.RUnlock()
 		return net.ErrClosed
 	}
-	sent, usable, err := b.sendLocked(bufs, e, time.Now())
+	now := time.Now()
+	if b.native != nil && len(bufs) == 1 {
+		b.native.sessions.record(bufs[0], now)
+	}
+	sent, usable, err := b.sendLocked(bufs, e, now)
+	if !usable && b.native != nil {
+		defer b.mu.RUnlock()
+		return b.native.send(bufs, b.links)
+	}
 	b.mu.RUnlock()
 	if sent {
 		return nil
@@ -353,9 +392,21 @@ func (b *Bind) receiver(l *link, recv conn.ReceiveFunc) conn.ReceiveFunc {
 				sizes[i] = 0
 				continue
 			}
-			if protocol.Data(p) {
+			data := protocol.Data(p)
+			if b.mixedRemotes != nil {
+				// A native packet stays point-to-point even if NAT reused a
+				// tuple that still has a live Engarde lease.
+				if data {
+					if configured := b.mixedRemotes[addr]; configured != nil && configured.owner.native.sessions.matches(p, now) {
+						eps[i] = configured
+					}
+					continue
+				}
+				data = protocol.MarkedUplink(p)
+			}
+			if data {
 				if b.private != nil {
-					if now.Before(l.until) {
+					if now.Before(l.until) || (b.native != nil && b.native.pinned) {
 						if p[0] != 4 && !b.clientHistory.first(p, now) {
 							sizes[i] = 0
 							continue
@@ -367,6 +418,9 @@ func (b *Bind) receiver(l *link, recv conn.ReceiveFunc) conn.ReceiveFunc {
 						continue
 					}
 				} else if r := b.routes[addr]; r != nil && now.Before(r.until) {
+					if b.mixedRemotes != nil {
+						p[3] = 0
+					}
 					if p[0] != 4 && !r.history.first(p, now) {
 						sizes[i] = 0
 						continue
@@ -402,18 +456,25 @@ func (b *Bind) control(l *link, ep *conn.StdNetEndpoint, p []byte, now time.Time
 		addr := net.UDPAddrFromAddrPort(ep.AddrPort)
 		switch protocol.Kind(p) {
 		case protocol.Hello:
-			sendControl(l, ep, protocol.NewChallenge(b.secret, addr, p, now, b.lease))
+			challenge := protocol.NewChallenge
+			if b.mixedRemotes != nil {
+				challenge = protocol.NewMixedChallenge
+			}
+			sendControl(l, ep, challenge(b.secret, addr, p, now, b.lease))
 		case protocol.Proof:
 			key, until, ok := protocol.Verify(b.secret, addr, p, now)
 			if !ok {
 				return
 			}
-			id, known := protocol.ProofPath(p)
-			if b.register(ep, key, id, known, until) {
+			id, known, selected := protocol.ProofRoute(p)
+			// Older v2 clients can send native packets after READY. On a
+			// shared listener only marked traffic gets a redundant reply.
+			nativeOnly := b.mixedRemotes != nil && selected&protocol.MarkedUplinks == 0
+			if nativeOnly || b.register(ep, key, id, known, until) {
 				sendControl(l, ep, protocol.NewReady(p))
 			}
 		default:
-			if protocol.Data(p) {
+			if protocol.Data(p) || (b.mixedRemotes != nil && protocol.MarkedUplink(p)) {
 				sendControl(l, ep, protocol.NewRevalidate())
 			}
 		}
@@ -426,16 +487,27 @@ func (b *Bind) control(l *link, ep *conn.StdNetEndpoint, p []byte, now time.Time
 		}
 		proof, lease, features := protocol.NewProof(b.private, l.hello, p)
 		if proof != nil {
-			l.proof, l.lease, l.features, l.proofTime = proof, lease, features, now
+			l.proof, l.lease, l.pendingFeatures, l.proofTime = proof, lease, features, now
+			l.retry = now.Add(time.Second)
 			sendControl(l, l.remote, proof)
 		}
 	case protocol.Ready:
 		if protocol.AcceptReady(p, l.proof) {
+			if b.native != nil && now.Sub(b.lastReady) >= time.Minute {
+				for _, other := range b.links {
+					if other != l && other.proof == nil {
+						other.retry = time.Time{}
+					}
+				}
+			}
+			b.lastReady = now
+			l.probeDelay = 0
+			l.features = l.pendingFeatures
 			l.until = l.proofTime.Add(l.lease)
 			l.renew = l.proofTime.Add(l.lease / 2)
 			l.hello, l.proof = nil, nil
 			if b.pending != nil && now.Before(l.until) {
-				if l.tx.Send([][]byte{b.pending}, l.remote) == nil {
+				if sendUplink(l, [][]byte{b.pending}) == nil {
 					b.pending = nil
 				}
 			}
@@ -514,6 +586,14 @@ func (b *Bind) tick(l *link, now time.Time) {
 	delay := time.Second
 	if !l.opened.IsZero() && now.Sub(l.opened) < 2*time.Second && l.until.IsZero() {
 		delay = 250 * time.Millisecond
+	}
+	if b.native != nil && now.Sub(b.lastReady) >= time.Minute && l.proof == nil {
+		if l.probeDelay == 0 {
+			l.probeDelay = time.Second
+		} else {
+			l.probeDelay = min(2*l.probeDelay, time.Minute)
+		}
+		delay = l.probeDelay
 	}
 	l.retry = now.Add(delay)
 	if l.hello == nil {

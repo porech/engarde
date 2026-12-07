@@ -170,12 +170,45 @@ func TestPathIDNegotiation(t *testing.T) {
 	if _, _, ok := Verify(secret, addr, p, now); !ok {
 		t.Fatal("path proof rejected")
 	}
-	if got, ok := ProofPath(p); !ok || got != id {
+	if got, ok, features := ProofRoute(p); !ok || got != id || features != FastRevalidation {
 		t.Fatal("signed path ID missing")
 	}
 	wrong := append([]byte(nil), c...)
 	wrong[len(wrong)-1] ^= 1
 	if proof, _, _ := NewProof(priv, h, wrong); proof != nil {
 		t.Fatal("accepted a different echoed path ID")
+	}
+}
+
+func TestMixedFraming(t *testing.T) {
+	priv, key := material()
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8123}
+	now := time.Now()
+	for _, mixed := range []bool{false, true} {
+		hello, _ := NewHello(key)
+		want := FastRevalidation
+		if mixed {
+			hello, _ = NewMixedHello(key)
+			want |= MarkedUplinks
+		}
+		c := NewMixedChallenge(Secret{}, addr, hello, now, 12)
+		p, _, got := NewProof(priv, hello, c)
+		if _, _, ok := Verify(Secret{}, addr, p, now); !ok || got != want {
+			t.Fatalf("mixed=%t selection=%v", mixed, got)
+		}
+		if _, _, got := ProofRoute(p); got != want {
+			t.Fatal("proof does not match negotiated mode")
+		}
+	}
+	for typ, size := range map[byte]int{1: 148, 2: 92, 3: 64, 4: 32} {
+		packet := make([]byte, size)
+		packet[0], packet[3] = typ, UplinkMarker
+		if Data(packet) || !MarkedUplink(packet) || Kind(packet) != 0 || MarkedUplink(packet[:size-1]) {
+			t.Fatal(typ)
+		}
+		packet[1] = 1
+		if MarkedUplink(packet) {
+			t.Fatal("invalid reserved byte")
+		}
 	}
 }

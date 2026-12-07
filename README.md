@@ -4,7 +4,7 @@
 
 ## Choosing a mode
 
-**Managed tunnel (v2)** loads your WireGuard profile, creates the virtual interface and applies addresses, routes, MTU and DNS. Build with `make integrated`, then run `wg-engarde up office.conf` with administrator privileges. It discovers eligible uplinks automatically and follows interface and address changes while the tunnel is running. Existing Engarde YAML can supply exclusions, labels, per-interface destinations and web manager settings. See the [platform setup and examples](experiments/wg-bind/README.md#managed-profiles).
+**Managed tunnel (v2)** loads your WireGuard profile, creates the virtual interface and applies addresses, routes, MTU and DNS. Build with `make integrated`, then run `wg-engarde up office.conf` with administrator privileges. The same interface accepts standard WireGuard peers and Engarde peers on one UDP port. The usual `[Peer]` sections supply the keys, AllowedIPs and optional endpoints. A native peer uses one copy of each packet. Engarde peers negotiate replication automatically. It discovers eligible uplinks automatically and follows interface and address changes while the tunnel is running. Existing Engarde YAML can supply exclusions, labels, per-interface destinations and web manager settings. See the [platform setup and examples](experiments/wg-bind/README.md#managed-profiles).
 
 **UDP relay (v2)** keeps WireGuard under the control of your existing application, kernel or router. Continue using `engarde-client` and `engarde-server` with their YAML files, or invoke them through `wg-engarde relay client` and `wg-engarde relay server`. The instructions below describe this mode.
 

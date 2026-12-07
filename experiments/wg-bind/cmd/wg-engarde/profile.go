@@ -83,11 +83,13 @@ func normalize(r io.Reader, w io.Writer) ([]string, error) {
 func pathGroups(endpoints []string, extra []string) ([][]string, error) {
 	var groups [][]string
 	index := make(map[string]int)
+	shared := make(map[string]bool)
 	for _, ep := range endpoints {
-		if _, ok := index[ep]; !ok {
-			index[ep] = len(groups)
-			groups = append(groups, []string{ep})
+		if _, ok := index[ep]; ok {
+			shared[ep] = true
 		}
+		index[ep] = len(groups)
+		groups = append(groups, []string{ep})
 	}
 	for _, spec := range extra {
 		var group int
@@ -95,6 +97,9 @@ func pathGroups(endpoints []string, extra []string) ([][]string, error) {
 			addr, err := numericEndpoint(primary)
 			if err != nil {
 				return nil, err
+			}
+			if shared[addr] {
+				return nil, fmt.Errorf("extra path is ambiguous for shared endpoint %s", addr)
 			}
 			var ok bool
 			group, ok = index[addr]

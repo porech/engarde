@@ -4,7 +4,7 @@ A client represents one WireGuard installation. All its interfaces share one Ed2
 
 ## Datagram formats
 
-One UDP datagram contains one WireGuard packet or one control frame. WireGuard packets retain their original bytes and MTU. The first four bytes encode WireGuard message types 1 through 4 in little-endian order. The three handshake message sizes are 148, 92 and 64 bytes. Transport messages are at least 32 bytes. WireGuard performs cryptographic validation.
+One UDP datagram contains one WireGuard packet or one control frame. Baseline WireGuard packets retain their original bytes and MTU. The first four bytes encode WireGuard message types 1 through 4 in little-endian order. The three handshake message sizes are 148, 92 and 64 bytes. Transport messages are at least 32 bytes. WireGuard performs cryptographic validation.
 
 Control frames start with a fixed eight-byte header. All control integers are unsigned and big-endian.
 
@@ -29,9 +29,11 @@ For example, the complete baseline REVALIDATE datagram is `45 4e 47 44 02 05 00 
 
 ## Extensions and compatibility
 
-TLV 0 is padding. Senders fill it with zeros and receivers ignore its value. TLV 1 in HELLO and CHALLENGE is a capabilities bitmap, exactly eight bytes and at most one occurrence. Missing means zero. The client offers bits, the server selects the intersection with its supported set, and the client rejects any unoffered selection. Bit 0 allows the client to act on an early REVALIDATE hint. The baseline works through periodic renewal. Remaining bits are unassigned.
+TLV 0 is padding. Senders fill it with zeros and receivers ignore its value. TLV 1 in HELLO and CHALLENGE is a capabilities bitmap, exactly eight bytes and at most one occurrence. Missing means zero. The client offers bits, the server selects the intersection with its supported set, and the client rejects any unoffered selection. Bit 0 allows the client to act on an early REVALIDATE hint. The baseline works through periodic renewal. Bit 1 negotiates marked client-to-server WireGuard datagrams on a shared native/Engarde listener. On a validated marked uplink the sender replaces byte 3 of the four-byte WireGuard type (zero-based offset) with `0xe2`. Bytes 0–2 and the message size retain their normal WireGuard values. The receiver checks the marked layout and the source lease, restores byte 3 to zero, then hands the whole packet to WireGuard for authentication. Server-to-client packets use the original header on the registered uplink socket. The marker adds zero bytes. Remaining bits are unassigned.
 
-The wireguard-go Bind experiment uses optional TLV 2 for a 16-byte client-generated path identifier. HELLO offers it and CHALLENGE echoes it. The field occurs at most once in each message. The cookie and client signature cover the echo. A verified proof lets the server replace the old tuple for the same client identity and path ID while keeping the other paths. Without an echo, address-based leases apply. The experiment adds no fields to WireGuard data packets.
+On the shared listener, unmarked WireGuard datagrams always enter the native receive path, even if the source IP and port still have an Engarde lease. A baseline v2 client can obtain READY and exchange native packets with one return path. Only a verified proof selecting bit 1 registers a redundant return group there. Dedicated Engarde-only listeners retain baseline framing.
+
+The wireguard-go Bind experiment uses optional TLV 2 for a 16-byte client-generated path identifier. HELLO offers it and CHALLENGE echoes it. The field occurs at most once in each message. The cookie and client signature cover the echo. A verified proof lets the server replace the old tuple for the same client identity and path ID while keeping the other paths. Without an echo, address-based leases apply. Path IDs appear only in control frames.
 
 Use a new optional TLV for advisory metadata. A feature that changes behavior needs explicit agreement in HELLO and CHALLENGE before use. Assign another capability bit or a new negotiation TLV when the bitmap fills. Put parameters requiring integrity in these two messages, which are bound into the cookie and signature. Future extensions to READY or REVALIDATE must treat their contents as unauthenticated hints. Reserve a new major for incompatible changes to the baseline. Keep major, message and extension assignments stable and retain older decoders when supporting older majors. The legacy, unversioned protocol has no fallback.
 

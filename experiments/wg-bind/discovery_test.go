@@ -102,3 +102,73 @@ func TestFutureInterfaceAndOfflineOverride(t *testing.T) {
 		t.Fatal("could not reset future exclusions")
 	}
 }
+
+func TestNativeAndRedundantPathsOnSameSession(t *testing.T) {
+	serverBind, err := NewProfile(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := deviceOnBind(t, "10.19.0.1", serverBind)
+	remote := deviceEndpoint(t, server)
+	clientBind, err := NewManaged([][]string{{remote}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loop *net.Interface
+	for i := range interfaces {
+		if interfaces[i].Flags&net.FlagLoopback != 0 {
+			loop = &interfaces[i]
+			break
+		}
+	}
+	if loop == nil {
+		t.Skip("no loopback for the isolated transport test")
+	}
+	var present atomic.Bool
+	clientBind.discovery.enumerate = func() ([]nic, error) {
+		if !present.Load() {
+			return nil, nil
+		}
+		return []nic{{name: loop.Name, index: loop.Index, addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}}, nil
+	}
+	client := deviceOnBind(t, "10.19.0.2", clientBind)
+	connectDevices(t, server, client, "")
+	connectDevices(t, client, server, remote)
+	direct := deviceEndpoint(t, client)
+	checkTransit := func(native bool) {
+		t.Helper()
+		transit(t, client, server)
+		transit(t, server, client)
+		cfg, err := server.device.IpcGet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(cfg, "endpoint="+direct+"\n") != native {
+			t.Fatalf("expected native=%t", native)
+		}
+	}
+	checkTransit(true)
+	for _, up := range []bool{true, false, true} {
+		present.Store(up)
+		clientBind.discovery.changed()
+		group := clientBind.discovery.groups[0].bind
+		until := time.Now().Add(5 * time.Second)
+		for {
+			group.mu.RLock()
+			active := len(group.links) > 0 && time.Now().Before(group.links[0].until)
+			group.mu.RUnlock()
+			if active == up {
+				break
+			}
+			if time.Now().After(until) {
+				t.Fatalf("path did not reach active=%t", up)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		checkTransit(!up)
+	}
+}

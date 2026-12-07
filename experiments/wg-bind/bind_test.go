@@ -173,3 +173,103 @@ func TestConcurrentHandshakeReplicas(t *testing.T) {
 		t.Fatal("history did not expire")
 	}
 }
+
+func TestNativePacketOnRegisteredTuple(t *testing.T) {
+	profile, err := NewProfile(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := profile.listener
+	b.groups = make(map[protocol.Key]map[netip.AddrPort]*route)
+	b.routes = make(map[netip.AddrPort]*route)
+	src := &conn.StdNetEndpoint{AddrPort: netip.MustParseAddrPort("127.0.0.1:51820")}
+	if !b.register(src, protocol.Key{1}, protocol.PathID{1}, true, time.Now().Add(time.Minute)) {
+		t.Fatal("registration")
+	}
+	packets := [][]byte{make([]byte, 32), make([]byte, 32)}
+	packets[0][0], packets[1][0], packets[1][3] = 4, 4, protocol.UplinkMarker
+	sizes := []int{32, 32}
+	ends := []conn.Endpoint{src, src}
+	read := b.receiver(b.links[0], func([][]byte, []int, []conn.Endpoint) (int, error) { return 2, nil })
+	if _, err := read(packets, sizes, ends); err != nil {
+		t.Fatal(err)
+	}
+	if sizes[0] != 32 || sizes[1] != 32 || ends[0] != src || ends[1] != b.routes[src.AddrPort].end || !bytes.Equal(packets[0], packets[1]) {
+		t.Fatal("native and marked datagrams did not retain distinct return endpoints")
+	}
+}
+
+func TestSharedProfileEndpointUsesNativeRoute(t *testing.T) {
+	const remote = "127.0.0.1:51820"
+	p, err := NewManaged([][]string{{remote}, {remote}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := p.ParseEndpoint(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ep.(*conn.StdNetEndpoint); !ok || len(p.discovery.groups) != 0 {
+		t.Fatal("shared destination attributed to a redundant path group")
+	}
+	if got := p.OuterAddresses(); len(got) != 1 || got[0] != remote {
+		t.Fatal(got)
+	}
+}
+
+func TestBaselineClientOnMixedListener(t *testing.T) {
+	profile, err := NewProfile(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, received := openTestBind(t, profile.listener)
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}
+	client, err := net.DialUDP("udp4", nil, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	exchange := func(request []byte) []byte {
+		t.Helper()
+		if _, err := client.Write(request); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 1200)
+		n, err := client.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return buf[:n]
+	}
+	id, err := New([]string{addr.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello, err := protocol.NewHello(id.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, _, caps := protocol.NewProof(id.private, hello, exchange(hello))
+	if caps != protocol.FastRevalidation || !protocol.AcceptReady(exchange(proof), proof) {
+		t.Fatal("baseline registration")
+	}
+	body := make([]byte, 32)
+	body[0] = 4
+	if _, err := client.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	ep := expect(t, received, body)
+	if _, ok := ep.(*conn.StdNetEndpoint); !ok {
+		t.Fatal("unmarked packet assigned to redundant group")
+	}
+	if err := profile.Send([][]byte{body}, ep); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 32)
+	if n, err := client.Read(buf); err != nil || n != len(body) || !bytes.Equal(body, buf) {
+		t.Fatal("native response", err)
+	}
+}

@@ -115,6 +115,7 @@ func NewManaged(groups [][]string, opts Options) (*ProfileBind, error) {
 	}
 	matched := false
 	for _, g := range d.groups {
+		g.bind.native.pinned = len(opts.ExcludedInterfaces) > 0
 		g.destination = &target{text: g.primary, addr: netip.MustParseAddrPort(g.primary)}
 		if len(groups) > 1 && opts.ListenAddr != g.primary && opts.DstAddr != g.primary {
 			continue
@@ -126,6 +127,7 @@ func NewManaged(groups [][]string, opts Options) (*ProfileBind, error) {
 				return nil, err
 			}
 		}
+		g.bind.native.pinned = g.bind.native.pinned || opts.DstAddr != "" || len(opts.DstOverrides) > 0
 		g.overrides = map[string]*target{}
 		for _, o := range opts.DstOverrides {
 			addr, err := d.target(o.DstAddr)
@@ -342,6 +344,7 @@ func (d *discovery) reconcile(g *remoteGroup, all []nic) {
 	}
 	b := g.bind
 	b.mu.Lock()
+	b.native.pinned = g.destination.text != g.primary || len(g.overrides) > 0 || len(d.opts.ExcludedInterfaces) > 0 || len(d.swaps) > 0
 	b.links = slices.DeleteFunc(b.links, func(l *link) bool {
 		if wanted[l.path.spec] && !l.path.failed.Load() {
 			delete(wanted, l.path.spec)

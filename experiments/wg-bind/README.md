@@ -1,15 +1,14 @@
 # Engarde as a wireguard-go Bind
 
 This experiment runs one WireGuard device per host. The server configures all
-WireGuard peers on that device through the standard UAPI. It learns each
-client's return paths using Engarde v2. Each client generates one ephemeral
+WireGuard peers on that device through the standard UAPI. It learns Engarde return paths through v2 registration and native endpoints through WireGuard roaming. Each client generates one ephemeral
 Ed25519 identity on startup and a random 16-byte identifier per uplink.
 WireGuard's private keys stay in the device.
 
 The fixed-path Bind uses the Go standard-network Bind. Discovered paths bind UDP sockets to each interface and source address. Linux reads batches directly into WireGuard buffers using epoll; macOS and Windows hand received datagrams to the WireGuard reader.
 It sends the same encrypted batch once per validated path, without a relay
 socket, an additional data header, a batching timer or a user-space data
-queue. A single initial handshake can wait for the first path registration.
+queue. In foreground Engarde-only mode a single initial handshake can wait for the first path registration.
 The Bind admits the first byte-identical handshake across the validated
 paths of each group. A short per-group history prevents duplicate handshake
 workers from processing the same exchange concurrently. WireGuard itself
@@ -34,6 +33,32 @@ sudo wg-engarde up /etc/wireguard/office.conf
 sudo wg-engarde status /etc/wireguard/office.conf
 sudo wg-engarde down /etc/wireguard/office.conf
 ~~~
+
+### Mixing native and redundant peers
+
+List every peer once in the WireGuard profile, with its usual `PublicKey`,
+`AllowedIPs` and optional `Endpoint`. A passive peer may omit `Endpoint`.
+All peers can use the same local `ListenPort`. The usual WireGuard handshake
+authenticates the peer in both modes.
+
+For a configured destination, WireGuard can start sending immediately over its
+normal UDP route. In parallel, each eligible uplink probes that destination
+with a versioned Engarde HELLO. An unanswered probe backs off up to one per
+minute per uplink. Once registration succeeds, Engarde copies the encrypted
+datagrams onto the live paths. If every path becomes unavailable, the
+configured destination can use native UDP until a path validates again.
+Explicit path lists, exclusions and destination overrides restrict this
+fallback to one eligible path. Native peers initiating towards a passive
+profile receive their replies directly from its listen port.
+
+Managed peers distinguish replicated uplinks by a negotiated marker in the
+existing four-byte packet type. The gateway restores the original header
+before WireGuard verifies the packet. Packet size and tunnel MTU stay the
+same. Older Engarde v2 clients that omit this capability can use the shared
+listener with one return path. On a profile where multiple peer keys have the
+exact same remote IP **and port**, outbound initiation uses native UDP. An
+authenticated packet arriving via a marked Engarde path can still establish a
+redundant return path for its peer.
 
 ### Automatic uplinks
 
@@ -101,8 +126,7 @@ startup; editing the list or the YAML file requires a down/up.
 | Windows | Install the executable and the matching signed `wintun.dll` from [Wintun](https://www.wintun.net/) in the administrator-protected `%ProgramFiles%\Engarde` directory. From an elevated PowerShell run `wg-engarde.exe up C:\VPN\office.conf`, then `status` or `down` with the same profile. Uses a demand-start Windows service, Wintun, native IP configuration and WireGuard for Windows profile semantics (including its script execution policy). After an unclean stop, use `down` to remove a leftover service before restarting. |
 
 The operating-system setup runs during profile lifecycle or network changes.
-WireGuard still performs the handshake and encrypts the data. Use Engarde v2
-at both ends. For an existing externally managed WireGuard tunnel, keep the
+WireGuard still performs the handshake and encrypts the data. Use current Engarde v2 at both ends for bidirectional redundancy. For an existing externally managed WireGuard tunnel, keep the
 regular relay programs and YAML, or run:
 
 ~~~sh
@@ -190,6 +214,7 @@ python3 -B network/roam.py
 python3 -B network/roam.py --shared
 python3 -B network/roam.py --managed --shared
 python3 -B network/roam.py --auto --shared
+python3 -B network/roam.py --mixed
 ~~~
 
 The LAN benchmark rotates the three modes and measures idle RTT, one TCP
@@ -210,3 +235,5 @@ the outer address and counts every copy of each targeted burst. Autonomous
 empty WireGuard keepalives are excluded. Both WireGuard handshake timestamps
 and process IDs must survive the changes. The single-public-endpoint variant
 puts two Linux routers between the client and a single-homed server.
+
+The mixed run uses an unmodified wireguard-go client alongside an Engarde client with two discovered uplinks. It checks both directions on the wire, including the uplink marker and the number of copies after renumbering and link recovery.

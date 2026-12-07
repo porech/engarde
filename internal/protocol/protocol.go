@@ -1,5 +1,5 @@
 // Package protocol implements the Engarde UDP control protocol. WireGuard data
-// bypasses this codec and is forwarded byte for byte.
+// uses native framing unless the peers negotiate marked uplinks.
 package protocol
 
 import (
@@ -34,10 +34,20 @@ type Secret [32]byte
 // Data recognizes the four WireGuard v1 message layouts. The little-endian
 // type (including three reserved zeros) is disjoint from the ASCII magic.
 func Data(p []byte) bool {
+	return dataWithMarker(p, 0)
+}
+
+// UplinkMarker replaces the fourth byte of a WireGuard header on negotiated
+// client-to-server paths. Restore zero before passing the packet to WireGuard.
+const UplinkMarker byte = 0xe2
+
+func MarkedUplink(p []byte) bool { return dataWithMarker(p, UplinkMarker) }
+
+func dataWithMarker(p []byte, marker byte) bool {
 	if len(p) < 4 {
 		return false
 	}
-	switch binary.LittleEndian.Uint32(p) {
+	switch binary.LittleEndian.Uint32(p) ^ (uint32(marker) << 24) {
 	case 1:
 		return len(p) == 148
 	case 2:
@@ -95,7 +105,7 @@ func body(p []byte, kind byte, core int) ([]byte, bool) {
 type Capabilities uint64
 
 const FastRevalidation Capabilities = 1
-const supported = FastRevalidation
+const MarkedUplinks Capabilities = 1 << 1
 
 func capabilities(ext []byte) (Capabilities, bool) {
 	var caps Capabilities
@@ -127,6 +137,14 @@ func appendCapabilities(b []byte, caps Capabilities) []byte {
 }
 
 func NewHello(key Key) ([]byte, error) {
+	return newHello(key, FastRevalidation)
+}
+
+func NewMixedHello(key Key) ([]byte, error) {
+	return newHello(key, FastRevalidation|MarkedUplinks)
+}
+
+func newHello(key Key, offered Capabilities) ([]byte, error) {
 	// Padding TLV makes HELLO at least as large as the stateless CHALLENGE.
 	b := make([]byte, challengeCore)
 	copy(b, key[:])
@@ -135,7 +153,7 @@ func NewHello(key Key) ([]byte, error) {
 		return nil, err
 	}
 	binary.BigEndian.PutUint16(b[helloCore+2:], challengeCore-helloCore-4)
-	return frame(Hello, appendCapabilities(b, supported)), nil
+	return frame(Hello, appendCapabilities(b, offered)), nil
 }
 
 // PathID identifies one uplink for the lifetime of a client identity. Type 2
@@ -143,7 +161,7 @@ func NewHello(key Key) ([]byte, error) {
 type PathID [16]byte
 
 func NewPathHello(key Key, id PathID) ([]byte, error) {
-	hello, err := NewHello(key)
+	hello, err := NewMixedHello(key)
 	if err != nil {
 		return nil, err
 	}
@@ -169,28 +187,28 @@ func pathField(ext []byte) (field []byte, valid bool) {
 	return field, true
 }
 
-// ProofPath reads the path ID echoed inside the challenge. Call only after
-// Verify has authenticated the proof and validated its structure.
-func ProofPath(proof []byte) (PathID, bool) {
-	var id PathID
+// ProofRoute reads the path ID and capabilities after Verify authenticates the proof.
+func ProofRoute(proof []byte) (id PathID, named bool, selected Capabilities) {
 	const start = header + ed25519.PublicKeySize + ed25519.SignatureSize
 	if len(proof) < start+header {
-		return id, false
+		return
 	}
 	end := start + header + int(binary.BigEndian.Uint16(proof[start+6:]))
 	if end > len(proof) {
-		return id, false
+		return
 	}
 	b, ok := body(proof[start:end], Challenge, challengeCore)
 	if !ok {
-		return id, false
+		return
 	}
-	field, ok := pathField(b[challengeCore:])
-	if !ok || field == nil {
-		return id, false
+	ext := b[challengeCore:]
+	selected, _ = capabilities(ext)
+	field, ok := pathField(ext)
+	if ok && field != nil {
+		copy(id[:], field[4:])
+		named = true
 	}
-	copy(id[:], field[4:])
-	return id, true
+	return
 }
 
 func cookie(secret Secret, addr *net.UDPAddr, key Key, challenge []byte) []byte {
@@ -207,6 +225,16 @@ func cookie(secret Secret, addr *net.UDPAddr, key Key, challenge []byte) []byte 
 }
 
 func NewChallenge(secret Secret, addr *net.UDPAddr, hello []byte, now time.Time, lease uint32) []byte {
+	return challenge(secret, addr, hello, now, lease, false)
+}
+
+// A mixed listener reserves all unmarked packets for native WireGuard. Only
+// clients offering marked uplinks can register a redundant return path.
+func NewMixedChallenge(secret Secret, addr *net.UDPAddr, hello []byte, now time.Time, lease uint32) []byte {
+	return challenge(secret, addr, hello, now, lease, true)
+}
+
+func challenge(secret Secret, addr *net.UDPAddr, hello []byte, now time.Time, lease uint32, mixed bool) []byte {
 	h, ok := body(hello, Hello, helloCore)
 	if !ok || len(hello) < header+challengeCore {
 		return nil
@@ -214,6 +242,10 @@ func NewChallenge(secret Secret, addr *net.UDPAddr, hello []byte, now time.Time,
 	offered, ok := capabilities(h[helloCore:])
 	if !ok {
 		return nil
+	}
+	supported := FastRevalidation
+	if mixed {
+		supported |= MarkedUplinks
 	}
 	var key Key
 	copy(key[:], h)
@@ -256,7 +288,7 @@ func NewProof(priv ed25519.PrivateKey, hello, challenge []byte) ([]byte, time.Du
 		return nil, 0, 0
 	}
 	selected, ok := capabilities(b[challengeCore:])
-	if !ok || selected&^(offered&supported) != 0 {
+	if !ok || selected&^(offered&(FastRevalidation|MarkedUplinks)) != 0 {
 		return nil, 0, 0
 	}
 	digest := sha256.Sum256(hello)

@@ -24,6 +24,15 @@ func (r *sendingRoutine) send(p []byte) error {
 	return err
 }
 
+// Called with the fan-out buffer exclusively owned until the UDP write returns.
+func (r *sendingRoutine) sendData(p []byte) error {
+	if r.validation.activeFeatures&protocol.MarkedUplinks != 0 {
+		p[3] = protocol.UplinkMarker
+		defer func() { p[3] = 0 }()
+	}
+	return r.send(p)
+}
+
 // Called under sendingChannelsMutex. A renewal leaves the existing lease
 // usable while its replacement is in flight.
 func (r *sendingRoutine) tick(now time.Time) error {
@@ -33,7 +42,7 @@ func (r *sendingRoutine) tick(now time.Time) error {
 	}
 	if v.hello == nil {
 		var err error
-		v.hello, err = protocol.NewHello(publicID)
+		v.hello, err = protocol.NewMixedHello(publicID)
 		if err != nil {
 			return err
 		}
@@ -77,7 +86,7 @@ func (r *sendingRoutine) control(p []byte, now time.Time) error {
 		v.proof = nil
 		v.nextSend = time.Time{}
 		if pending != nil && now.Before(v.until) {
-			if err := r.send(pending); err != nil {
+			if err := r.sendData(pending); err != nil {
 				return err
 			}
 			pending = nil
@@ -172,7 +181,7 @@ func receiveFromWireguard(sock *net.UDPConn) {
 			if !now.Before(r.validation.until) {
 				continue
 			}
-			if err := r.send(p); err != nil {
+			if err := r.sendData(p); err != nil {
 				removeRoutine(name)
 				continue
 			}
