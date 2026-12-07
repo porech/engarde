@@ -7,9 +7,21 @@
 - **Git** -- used to embed version information in the binaries
 - **Make** -- for the automated build
 
+## Choosing a build
+
+From a clean checkout:
+
+```sh
+git clone --branch v2 https://github.com/porech/engarde.git
+cd engarde
+make integrated             # wg-engarde for this host, with the web manager
+```
+
+A platform target such as `make linux-amd64` builds all three executables for that platform. On native Windows, use the CI artifact or cross-compile from a Unix build host. Sign in to GitHub and select a successful [v2 build](https://github.com/porech/engarde/actions/workflows/build.yml?query=branch%3Av2) to download platform archives and SHA-256 checksums.
+
 ## Quick build (all platforms)
 
-To build the frontend and all client/server binaries for every supported platform:
+To build the frontend and the managed and relay binaries for the default matrix:
 
 ```sh
 make
@@ -33,7 +45,7 @@ make client         # client for all platforms
 make server-linux-amd64  # single target
 ```
 
-Platform and single-binary targets prepare the frontend automatically, including with parallel Make. MIPS targets are available on request, for example `make linux-mipsle`. They are outside the default release matrix.
+Platform and single-binary targets prepare the frontend automatically, including with parallel Make. MIPS targets are available on request, for example `make linux-mipsle`. The development CI also packages these three Linux MIPS targets.
 
 ### Build without the web manager
 
@@ -54,7 +66,7 @@ Run `make frontend` to prepare the Angular assets for a direct Go build with the
 
 ### 2. Build the Go binaries
 
-Each binary is built with `go build`, targeting `./cmd/engarde-client` or `./cmd/engarde-server`:
+Each relay binary is built with `go build`, targeting `./cmd/engarde-client` or `./cmd/engarde-server`:
 
 ```sh
 go build -ldflags "-s -w" -o engarde-client ./cmd/engarde-client
@@ -90,3 +102,11 @@ See the full list with `go tool dist list`.
 ## Testing
 
 Run `go test -race ./...` after building the frontend, or `go test -race -tags headless ./...` from a clean checkout. The [network resilience suite](tests/network/README.md) runs the client and server with kernel WireGuard over isolated Docker networks and can exercise path loss, NAT changes and session recovery.
+
+
+The managed device has its own Go module. After `make frontend`, run
+`(cd experiments/wg-bind && go test -race ./...)`. To test both modules
+without frontend assets, use `go test -race -tags headless ./...` in each
+module. The [managed profile workflow](.github/workflows/managed-profiles.yml)
+also exercises Linux discovery and roaming, and native macOS and Windows
+profile lifecycles.

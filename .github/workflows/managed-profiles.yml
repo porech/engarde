@@ -1,10 +1,10 @@
 name: Native managed profiles
 on:
   workflow_dispatch:
+  push:
+    branches: [v2, main]
   pull_request:
-    paths:
-      - 'experiments/wg-bind/**'
-      - '.github/workflows/managed-profiles.yml'
+    branches: [v2, main]
 
 permissions:
   contents: read
@@ -71,4 +71,7 @@ jobs:
             -v "$RUNNER_TEMP/wg-engarde:/usr/bin/wg-engarde:ro" -v "$RUNNER_TEMP/probe:/probe:ro" \
             -v "$PWD/network/profile.sh:/profile.sh:ro" -e DISCOVERY=1 -e PROBE=/probe \
             engarde-v2-nettest-local sh /profile.sh
-          WG_GO_BIN=/dev/null WG_ENGARDE_BIN="$RUNNER_TEMP/wg-engarde" python3 -B network/roam.py --auto --shared
+          go build -o "$RUNNER_TEMP/wireguard-go" golang.zx2c4.com/wireguard
+          export WG_GO_BIN="$RUNNER_TEMP/wireguard-go" WG_ENGARDE_BIN="$RUNNER_TEMP/wg-engarde"
+          python3 -B network/roam.py --auto --shared
+          python3 -B network/roam.py --mixed

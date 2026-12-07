@@ -1,130 +1,80 @@
-name: Build and Deploy
+name: Build Engarde
 
 on:
   push:
+    branches: [v2, main]
+  pull_request:
+    branches: [v2, main]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
+    name: Build ${{ matrix.os }}
     runs-on: ubuntu-latest
-
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, windows, darwin]
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-
-    - name: Set up Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: '22.21.0'
-
-    - name: Set up Go
-      uses: actions/setup-go@v4
-      with:
-        go-version: '1.25.3'
-
-    - name: Test headless binaries from a clean checkout
-      run: go test -race -tags headless ./...
-
-    - name: Test integrated WireGuard device
-      working-directory: experiments/wg-bind
-      run: go test -race -tags headless ./...
-
-    - name: Build Go application
-      run: make -j2
-
-    - name: Deploy to GitHub Pages
-      run: |
-        BRANCH="${GITHUB_REF_NAME}"
-
-        # Configure git
-        git config user.name "github-actions[bot]"
-        git config user.email "github-actions[bot]@users.noreply.github.com"
-
-        # Save build artifacts
-        cp -r dist /tmp/dist
-
-        # Fetch or create gh-pages branch
-        git fetch origin gh-pages:gh-pages 2>/dev/null || git checkout --orphan gh-pages
-
-        git checkout gh-pages
-
-        # Clean untracked files left over from the build step
-        git clean -fd
-
-        # Remove old builds for this branch, keep others
-        rm -rf "$BRANCH"
-        mkdir -p "$BRANCH"
-        cp -r /tmp/dist/* "$BRANCH/"
-
-        # Generate index.html for every directory
-        generate_index() {
-          local dir="$1"
-          local rel="${dir#./}"
-          local title="${rel:-.}"
-
-          {
-            cat <<'HEADER'
-        <!DOCTYPE html>
-        <html>
-        <head>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>
-          body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 800px; margin: 40px auto; padding: 0 20px; color: #333; }
-          h1 { border-bottom: 1px solid #eee; padding-bottom: 10px; }
-          table { width: 100%; border-collapse: collapse; }
-          th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid #eee; }
-          th { font-weight: 600; color: #666; }
-          a { color: #0366d6; text-decoration: none; }
-          a:hover { text-decoration: underline; }
-          .size { color: #666; }
-        </style>
-        HEADER
-            echo "<title>Index of /${title}</title>"
-            echo "</head><body>"
-            echo "<h1>Index of /${title}</h1>"
-            echo "<table><thead><tr><th>Name</th><th>Size</th></tr></thead><tbody>"
-
-            # Parent directory link
-            if [ "$dir" != "." ]; then
-              echo '<tr><td><a href="../">../</a></td><td></td></tr>'
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.3'
+          cache-dependency-path: |
+            go.sum
+            experiments/wg-bind/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.21.0'
+          cache: npm
+          cache-dependency-path: webmanager/package-lock.json
+      - name: Test headless binaries from a clean checkout
+        if: matrix.os == 'linux'
+        run: |
+          go test -race -tags headless ./...
+          (cd experiments/wg-bind && go test -race -tags headless ./...)
+      - name: Build binaries with the web manager
+        env:
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          case "$TARGET_OS" in
+            linux) make -j2 linux linux-mips linux-mipsle linux-mips64 ;;
+            windows) make -j2 windows ;;
+            darwin) make -j2 darwin ;;
+          esac
+      - name: Test binaries with the web manager
+        if: matrix.os == 'linux'
+        run: |
+          go test -race ./...
+          (cd experiments/wg-bind && go test -race ./...)
+      - name: Package each architecture
+        env:
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          mkdir packages
+          wg_module=$(cd experiments/wg-bind && go list -m -f '{{.Dir}}' golang.zx2c4.com/wireguard)
+          for directory in dist/"$TARGET_OS"/*; do
+            arch="${directory##*/}"
+            name="engarde-$TARGET_OS-$arch"
+            suffix=""
+            if [[ "$TARGET_OS" == windows ]]; then suffix=".exe"; fi
+            for binary in wg-engarde engarde-client engarde-server; do test -s "$directory/$binary$suffix"; done
+            cp LICENSE.txt engarde.yml.sample "$directory/"
+            cp "$wg_module/LICENSE" "$directory/LICENSE-wireguard-go"
+            if [[ "$TARGET_OS" == windows ]]; then
+              cp experiments/wg-bind/cmd/wg-engarde/COPYING-WireGuard-Windows "$directory/"
+              (cd "$directory" && zip -q "$GITHUB_WORKSPACE/packages/$name.zip" *)
+            else
+              tar -czf "packages/$name.tar.gz" -C "$directory" .
             fi
-
-            # List directories first, then files
-            for entry in "$dir"/*/; do
-              [ -d "$entry" ] || continue
-              name="$(basename "$entry")"
-              echo "<tr><td><a href=\"${name}/\">${name}/</a></td><td>-</td></tr>"
-            done
-
-            for entry in "$dir"/*; do
-              [ -f "$entry" ] || continue
-              name="$(basename "$entry")"
-              [ "$name" = "index.html" ] && continue
-              size=$(stat --format=%s "$entry" 2>/dev/null || stat -f%z "$entry" 2>/dev/null)
-              if [ "$size" -ge 1048576 ] 2>/dev/null; then
-                hsize="$(awk "BEGIN{printf \"%.1f MB\", $size/1048576}")"
-              elif [ "$size" -ge 1024 ] 2>/dev/null; then
-                hsize="$(awk "BEGIN{printf \"%.1f KB\", $size/1024}")"
-              else
-                hsize="${size} B"
-              fi
-              echo "<tr><td><a href=\"${name}\">${name}</a></td><td class=\"size\">${hsize}</td></tr>"
-            done
-
-            echo "</tbody></table></body></html>"
-          } > "$dir/index.html"
-        }
-
-        export -f generate_index
-        find . -type d \
-          -not -path './.git*' \
-          -exec bash -c 'generate_index "$0"' {} \;
-
-        # Commit and push
-        git add -A
-        git diff --cached --quiet && echo "No changes to deploy" && exit 0
-        git commit -m "Deploy builds for ${BRANCH} (${GITHUB_SHA::7})"
-        git push origin gh-pages
+          done
+          (cd packages && sha256sum engarde-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engarde-${{ matrix.os }}-${{ github.sha }}
+          path: packages/
+          if-no-files-found: error
+          compression-level: 0

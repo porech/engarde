@@ -1,6 +1,6 @@
-# Engarde as a wireguard-go Bind
+# Managed WireGuard profiles in Engarde v2
 
-This experiment runs one WireGuard device per host. The server configures all
+Each managed profile runs a wireguard-go device. The server configures all
 WireGuard peers on that device through the standard UAPI. It learns Engarde return paths through v2 registration and native endpoints through WireGuard roaming. Each client generates one ephemeral
 Ed25519 identity on startup and a random 16-byte identifier per uplink.
 WireGuard's private keys stay in the device.
