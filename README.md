@@ -18,7 +18,17 @@ Both connections carry the whole stream. On two healthy uplinks, budget roughly 
 
 **A shorter path for each packet.** v1 handed encrypted packets to a separate UDP relay on each host. In v2 managed mode, `wg-engarde` runs wireguard-go and sends the copies directly from its UDP transport. That removes the local relay socket hop on each end. On Linux it also handles packets in batches, without waiting to fill a batch. Replication adds no bytes to a WireGuard data packet. Each extra copy still costs bandwidth and CPU.
 
-If you keep the separate relay, expect performance close to v1. In our two-path Linux ARM64 VM test at 600 Mbit/s offered upstream, the v1 relay delivered 598.48 Mbit/s and the v2 relay delivered 599.11 Mbit/s. [Relay measurements](tests/network/README.md#reference-measurements)
+How much difference does that make? Here is the median **TCP throughput received inside the tunnel** in three runs on the same two-vCPU Linux ARM64 VM. We used one uncapped stream in each direction. With two uplinks, each carried a copy of the same stream.
+
+| Tunnel | Uplinks | Laptop → studio | Studio → laptop |
+| --- | ---: | ---: | ---: |
+| v1 relay | 1 | 1.34 Gbit/s | 1.30 Gbit/s |
+| v2 managed | 1 | 4.42 Gbit/s | 2.91 Gbit/s |
+| v1 relay | 2 | 0.71 Gbit/s | 0.77 Gbit/s |
+| v2 managed | 2 | 2.98 Gbit/s | 2.08 Gbit/s |
+| Plain Linux kernel WireGuard | 1 | 5.86 Gbit/s | 5.90 Gbit/s |
+
+For the two-uplink radio setup, v2 managed carried **4.2× as much application traffic upstream and 2.7× downstream** as the v1 relay. The kernel WireGuard row gives the single-link reference for this VM. If you choose the standalone v2 relay, its throughput tracked the v1 relay closely in our separate fixed-rate UDP tests. [TCP test setup and raw results](tests/network/README.md#single-stream-tcp-capacity) · [UDP relay measurements](tests/network/README.md#reference-measurements)
 
 For the live-radio case, we also tested the integrated transport with 32-byte UDP echo packets and 2% simulated loss in each direction on each path. Across three runs, one path returned 1,723 of 1,800 echoes. Two paths returned 1,799, with zero duplicates delivered to the application. Median round-trip time was about 12 ms in both configurations. This was a Linux VM test of the v2 transport with fixed paths. [Managed benchmark and test conditions](experiments/wg-bind/README.md#reproducing-the-tests)
 

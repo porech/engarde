@@ -1,0 +1,30 @@
+{"mode": "v1-relay", "paths": 1, "repeat": 1, "direction": "up", "path_bytes": [1124803132], "bps": 1374505275.017413}
+{"mode": "v1-relay", "paths": 1, "repeat": 1, "direction": "down", "path_bytes": [1130676068], "bps": 1378810981.310701}
+{"mode": "v2-managed", "paths": 1, "repeat": 1, "direction": "up", "path_bytes": [3842180638], "bps": 4838618523.4747}
+{"mode": "v2-managed", "paths": 1, "repeat": 1, "direction": "down", "path_bytes": [2435768766], "bps": 3037720419.191413}
+{"mode": "kernel", "paths": 1, "repeat": 1, "direction": "up", "path_bytes": [5190069464], "bps": 6372232311.528748}
+{"mode": "kernel", "paths": 1, "repeat": 1, "direction": "down", "path_bytes": [5042918206], "bps": 6116737725.909548}
+{"mode": "v1-relay", "paths": 2, "repeat": 1, "direction": "up", "path_bytes": [592467830, 592467830], "bps": 724707898.5406966}
+{"mode": "v1-relay", "paths": 2, "repeat": 1, "direction": "down", "path_bytes": [672064844, 672064844], "bps": 818740913.1582453}
+{"mode": "v2-managed", "paths": 2, "repeat": 1, "direction": "up", "path_bytes": [2351363698, 2351363698], "bps": 2968515783.70941}
+{"mode": "v2-managed", "paths": 2, "repeat": 1, "direction": "down", "path_bytes": [1666983816, 1666983816], "bps": 2113728834.506489}
+{"mode": "v2-managed", "paths": 1, "repeat": 2, "direction": "up", "path_bytes": [3488552526], "bps": 4417402867.694548}
+{"mode": "v2-managed", "paths": 1, "repeat": 2, "direction": "down", "path_bytes": [2336379360], "bps": 2912859655.070003}
+{"mode": "kernel", "paths": 1, "repeat": 2, "direction": "up", "path_bytes": [4795369590], "bps": 5857460378.46032}
+{"mode": "kernel", "paths": 1, "repeat": 2, "direction": "down", "path_bytes": [4795138256], "bps": 5808653830.553385}
+{"mode": "v1-relay", "paths": 2, "repeat": 2, "direction": "up", "path_bytes": [574633148, 574633148], "bps": 668271562.6453397}
+{"mode": "v1-relay", "paths": 2, "repeat": 2, "direction": "down", "path_bytes": [635506806, 635506876], "bps": 763400429.260862}
+{"mode": "v2-managed", "paths": 2, "repeat": 2, "direction": "up", "path_bytes": [2397407016, 2397407016], "bps": 3033141061.371926}
+{"mode": "v2-managed", "paths": 2, "repeat": 2, "direction": "down", "path_bytes": [1634177284, 1634177284], "bps": 2033485612.38421}
+{"mode": "v1-relay", "paths": 1, "repeat": 2, "direction": "up", "path_bytes": [1054433026], "bps": 1282776310.7923062}
+{"mode": "v1-relay", "paths": 1, "repeat": 2, "direction": "down", "path_bytes": [1070709076], "bps": 1301458172.7042406}
+{"mode": "kernel", "paths": 1, "repeat": 3, "direction": "up", "path_bytes": [4802790878], "bps": 5859679051.173475}
+{"mode": "kernel", "paths": 1, "repeat": 3, "direction": "down", "path_bytes": [4835303022], "bps": 5896935396.117238}
+{"mode": "v1-relay", "paths": 2, "repeat": 3, "direction": "up", "path_bytes": [582492668, 582492668], "bps": 709984199.6806502}
+{"mode": "v1-relay", "paths": 2, "repeat": 3, "direction": "down", "path_bytes": [636562576, 636562576], "bps": 766727511.8936356}
+{"mode": "v2-managed", "paths": 2, "repeat": 3, "direction": "up", "path_bytes": [2336322052, 2336321632], "bps": 2979959869.30248}
+{"mode": "v2-managed", "paths": 2, "repeat": 3, "direction": "down", "path_bytes": [1671532504, 1671532264], "bps": 2079890752.5623872}
+{"mode": "v1-relay", "paths": 1, "repeat": 3, "direction": "up", "path_bytes": [1097184774], "bps": 1341141271.4330995}
+{"mode": "v1-relay", "paths": 1, "repeat": 3, "direction": "down", "path_bytes": [1047683478], "bps": 1277234538.665088}
+{"mode": "v2-managed", "paths": 1, "repeat": 3, "direction": "up", "path_bytes": [3316361758], "bps": 4154774260.6816835}
+{"mode": "v2-managed", "paths": 1, "repeat": 3, "direction": "down", "path_bytes": [2261585070], "bps": 2846986508.50728}

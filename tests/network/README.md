@@ -60,3 +60,19 @@ At 600 Mbit/s on two paths, median v2 delivery was 599.11 Mbit/s upstream and 59
 Two additional four-second trials per direction used 128-byte payloads on two paths. Both revisions delivered 25 Mbit/s without loss. At 100 Mbit/s offered (about 98,000 application packets per second), v2 delivered 91.46 Mbit/s upstream and 97.43 downstream. Master delivered 91.35 and 97.62 Mbit/s. These packet-rate limits were measured on the entire tunnel and VM.
 
 A local experiment connected each client UDP socket to its fixed server endpoint. At 300 and 600 Mbit/s with 1200-byte payloads it saved 0.6–1.2 percentage points of combined CPU in the median of three trials. With 128-byte payloads at 100 Mbit/s it delivered 93.31 Mbit/s upstream and 99.02 downstream in two trials. CPU stayed close to baseline. The production client retains its existing UDP socket behavior.
+
+## Single-stream TCP capacity
+
+Use [compare_tunnels.py](compare_tunnels.py) to compare the v1 relay with kernel WireGuard, the v2 managed profile with automatic uplink discovery, and kernel WireGuard on its own. Run the script from a v2 checkout with a Linux Docker engine that provides kernel WireGuard and `/dev/net/tun`. Both peers and the traffic generator share that engine.
+
+Prepare the v1 relay executables for the Docker engine architecture as above and name them `client` and `server` in the same directory. Build the v2 managed executable for the same architecture and with the same Go version. For example, on an ARM64 engine, from the v2 repository root after `make frontend`:
+
+```sh
+(cd experiments/wg-bind && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/wg-engarde ./cmd/wg-engarde)
+docker build -t engarde-v2-nettest-local tests/network
+python3 -B tests/network/compare_tunnels.py /tmp/engarde-bench-master /tmp/wg-engarde > tcp.jsonl
+```
+
+Each of three rounds rotates the order of the five configurations and creates a fresh tunnel for each. iperf3 runs one uncapped TCP stream in each direction separately, omitting a one-second warm-up and measuring five seconds. Rates are application data received inside the tunnel. Client-interface byte counters check that each replicated path carries at least 90% of the bytes seen on the busiest path in that direction. The figures describe the virtual LAN and its shared CPU budget.
+
+The [reference results](tcp-capacity.jsonl) cover v1 `5753a7bd` and v2 `32682957` built with Go 1.26.4, using iperf3 3.19.1, a 1420-byte tunnel MTU and two shared vCPUs on Linux 6.8.0-117-generic ARM64. Each record contains receiver bit/s and outer byte counts. Upstream is client to server. The [README comparison](../../README.md#what-do-i-gain-over-v1) uses the median of the three receiver rates for each configuration and direction.
