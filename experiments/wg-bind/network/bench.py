@@ -42,7 +42,8 @@ def configure(node, kind, ip, paths=()):
         inside(node, "ip", "-details", "-j", "link", "show", "dev", "wg0")
     )[0]
     assert details["linkinfo"]["info_kind"] == "tun", details
-    inside(node, "sh", "-ec", "umask 077; wg genkey > /tmp/ephemeral.key")
+    inside(node, "sh", "-ec",
+           "umask 077; mkdir -p /etc/wireguard; wg genkey > /etc/wireguard/ephemeral.key")
     inside(
         node,
         "wg",
@@ -51,7 +52,7 @@ def configure(node, kind, ip, paths=()):
         "listen-port",
         "51820",
         "private-key",
-        "/tmp/ephemeral.key",
+        "/etc/wireguard/ephemeral.key",
     )
     inside(node, "ip", "addr", "add", ip + "/24", "dev", "wg0")
     inside(node, "ip", "link", "set", "wg0", "mtu", "1420", "up")

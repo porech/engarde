@@ -134,9 +134,10 @@ startup; editing the list or the YAML file requires a down/up.
 
 On Ubuntu hosts that enforce an AppArmor profile for `wg`, look for a
 denied connection to `/run/wireguard/<interface>.sock` if `wg addconf`
-reports “Permission denied”. Allow the root-owned control socket of your
-interface in `/etc/apparmor.d/local/wg` (for example
-`owner /run/wireguard/office.sock rw,`) and reload the profile with
+reports “Permission denied”. In `/etc/apparmor.d/local/wg`, allow listing
+the socket directory (`owner /run/wireguard/ r,`) and connecting to your
+interface's socket (for example `owner /run/wireguard/office.sock rw,`).
+Reload the profile with
 `sudo apparmor_parser -r /etc/apparmor.d/wg`. [Ubuntu AppArmor guide](https://ubuntu.com/server/docs/how-to/security/apparmor/)
 
 The operating-system setup runs during profile lifecycle or network changes.
