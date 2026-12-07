@@ -12,6 +12,10 @@ import (
 )
 
 func TestPathLifecycle(t *testing.T) {
+	oldManager := clConfig.WebManager.ListenAddr
+	clConfig.WebManager.ListenAddr = "127.0.0.1:9001"
+	t.Cleanup(func() { clConfig.WebManager.ListenAddr = oldManager })
+	beforeSent, beforeExtra := packetsSent, extraCopies
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -95,4 +99,8 @@ func TestPathLifecycle(t *testing.T) {
 	if protocol.Kind(next()) != protocol.Hello || !r.validation.until.After(now.Add(16*time.Second)) {
 		t.Fatal("NAT change did not start revalidation")
 	}
+	if r.tx != 1 || packetsSent-beforeSent != 1 || extraCopies != beforeExtra {
+		t.Fatal("buffered datagram should count once and renewals should not count")
+	}
+
 }

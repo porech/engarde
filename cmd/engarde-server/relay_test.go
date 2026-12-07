@@ -70,6 +70,7 @@ func TestMultiClientRoutingAndExpiry(t *testing.T) {
 	front, backend := socket(t), socket(t)
 	server := front.LocalAddr().(*net.UDPAddr)
 	r := newRelay(front, backend.LocalAddr().(*net.UDPAddr), protocol.Secret{}, 30, 0)
+	r.measure = true
 	done := make(chan error, 1)
 	go func() { done <- r.serve() }()
 	t.Cleanup(func() { front.Close(); <-done })
@@ -125,6 +126,20 @@ func TestMultiClientRoutingAndExpiry(t *testing.T) {
 		t.Fatal("wrong return peer")
 	}
 	quiet(t, a)
+	groups := r.replicationStatus(time.Now())
+	if len(groups) != 2 {
+		t.Fatalf("got %d transport groups", len(groups))
+	}
+	for _, g := range groups {
+		if g.Sent != 1 || g.ExtraCopies != uint64(g.Validated-1) {
+			t.Fatalf("unexpected replication counters: %+v", g)
+		}
+		for _, p := range g.Paths {
+			if p.TX != 1 || p.RX != 1 {
+				t.Fatalf("unexpected path counters: %+v", p)
+			}
+		}
+	}
 	r.expire(time.Now().Add(time.Minute))
 	if len(r.snapshot(time.Now())) != 0 {
 		t.Fatal("paths survived expiry")

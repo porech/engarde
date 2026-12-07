@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/porech/engarde/v2/internal/assets"
+	"github.com/porech/engarde/v2/internal/traffic"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -58,13 +59,14 @@ func webGetList(w http.ResponseWriter, r *http.Request) {
 	rspSockets := router.snapshot(time.Now())
 
 	rspObject := struct {
-		Type          string      `json:"type"`
-		Version       string      `json:"version"`
-		Description   string      `json:"description"`
-		ListenAddress string      `json:"listenAddress"`
-		DstAddress    string      `json:"dstAddress"`
-		Sockets       []webSocket `json:"sockets"`
-	}{"server", Version, srConfig.Description, srConfig.ListenAddr, srConfig.DstAddr, rspSockets}
+		Replication   []traffic.Group `json:"replication"`
+		Type          string          `json:"type"`
+		Version       string          `json:"version"`
+		Description   string          `json:"description"`
+		ListenAddress string          `json:"listenAddress"`
+		DstAddress    string          `json:"dstAddress"`
+		Sockets       []webSocket     `json:"sockets"`
+	}{router.replicationStatus(time.Now()), "server", Version, srConfig.Description, srConfig.ListenAddr, srConfig.DstAddr, rspSockets}
 	rspJSON, err := json.Marshal(rspObject)
 	if err != nil {
 		w.WriteHeader(500)

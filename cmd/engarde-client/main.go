@@ -40,6 +40,7 @@ type dstOverride struct {
 }
 
 type sendingRoutine struct {
+	tx, rx     uint64
 	SrcSock    *net.UDPConn
 	SrcAddr    string
 	DstAddr    *net.UDPAddr
@@ -58,6 +59,7 @@ var publicID protocol.Key
 // Protected by sendingChannelsMutex, together with the path states.
 var localPeer *net.UDPAddr
 var pending []byte
+var packetsSent, extraCopies uint64
 
 // Version is passed by the compiler
 var Version = "UNOFFICIAL BUILD"

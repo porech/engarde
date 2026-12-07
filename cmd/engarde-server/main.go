@@ -102,6 +102,7 @@ func main() {
 	handleErr(err, "Generating path-cookie secret")
 	router = newRelay(ClientSocket, WireguardAddr, secret, uint32(srConfig.ClientTimeout), srConfig.WriteTimeout*time.Millisecond)
 	if srConfig.WebManager.ListenAddr != "" {
+		router.measure = true
 		go webserver(srConfig.WebManager.ListenAddr, srConfig.WebManager.Username, srConfig.WebManager.Password)
 	}
 	handleErr(router.serve(), "Reading client socket")

@@ -94,7 +94,14 @@ client:
 The web manager uses the existing UI and `/api/v1` endpoints. It supports
 descriptions, optional Basic authentication, per-interface state and last
 activity, temporary include/exclude, toggle and reset. The server view lists
-validated client addresses. Linux reads and sends UDP batches without a
+validated client addresses. Both the integrated and relay dashboards report
+replication per Engarde transport group. Each successful fan-out counts one
+logical datagram and one extra copy per additional successful path. The path
+table shows local TX writes and RX copies before WireGuard deduplication.
+Counters cover WireGuard packets on validated Engarde paths, including
+keepalives. Control messages and native fallback are excluded. Group totals
+follow the group lifetime; path totals restart when a path is recreated.
+The live multiplier uses counter changes between dashboard polls. Linux reads and sends UDP batches without a
 batching timer. Client `writeTimeout` is in milliseconds (default 10,
 negative disables it). For a passive server, YAML `server.listenAddr` can
 select its public bind address and port; `clientTimeout` sets the lease in

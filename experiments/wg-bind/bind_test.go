@@ -273,3 +273,38 @@ func TestBaselineClientOnMixedListener(t *testing.T) {
 		t.Fatal("native response", err)
 	}
 }
+
+type writeResult struct{ err error }
+
+func (w writeResult) Send([][]byte, conn.Endpoint) error { return w.err }
+
+func TestReplicationCountsSuccessfulBatchWrites(t *testing.T) {
+	group := []string{"127.0.0.1:9010", "127.0.0.1:9011", "127.0.0.1:9012"}
+	profile, err := NewManaged([][]string{group}, Options{WebManager: WebOptions{ListenAddr: "127.0.0.1:9001"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := profile.outgoing[0]
+	now := time.Now()
+	b.lastReady = now
+	for _, l := range b.links {
+		l.until = now.Add(time.Minute)
+		l.tx = writeResult{}
+	}
+	b.links[1].tx = writeResult{net.ErrClosed}
+	bufs := [][]byte{make([]byte, 32), make([]byte, 32)}
+	bufs[0][0], bufs[1][0] = 4, 4
+	b.sendLocked(bufs, b.links[0].end, now)
+	g := profile.replicationStatus(now)[0]
+	if g.Validated != 3 || g.Sent != 2 || g.ExtraCopies != 2 || g.Paths[0].TX != 2 || g.Paths[1].TX != 0 || g.Paths[2].TX != 2 {
+		t.Fatalf("failed writes counted in replication: %+v", g)
+	}
+	for _, l := range b.links {
+		l.until = now
+	}
+	b.sendLocked(bufs, b.links[0].end, now)
+	g = profile.replicationStatus(now)[0]
+	if g.Validated != 0 || g.Sent != 2 || g.ExtraCopies != 2 {
+		t.Fatalf("expired paths counted: %+v", g)
+	}
+}

@@ -41,6 +41,7 @@ type transmitter interface {
 }
 
 type link struct {
+	counts     pathCounts
 	opened     time.Time
 	tx         transmitter
 	path       *physical
@@ -91,32 +92,34 @@ func (h *handshakeHistory) first(p []byte, now time.Time) bool {
 }
 
 type route struct {
-	last    atomic.Int64
-	history *handshakeHistory
-	named   bool
-	id      protocol.PathID
-	end     *endpoint
-	until   time.Time
+	counts pathCounts
+	last   atomic.Int64
+	group  *groupActivity
+	named  bool
+	id     protocol.PathID
+	end    *endpoint
+	until  time.Time
 }
 
 type Bind struct {
 	// Only profile listeners share their port with native WireGuard. Outbound
 	// profile groups have a direct destination on that socket for native peers.
-	mixedRemotes  map[netip.AddrPort]*endpoint
-	native        *nativePeer
-	lastReady     time.Time
-	clientHistory handshakeHistory
-	histories     map[protocol.Key]*handshakeHistory
-	mu            sync.RWMutex
-	links         []*link
-	key           protocol.Key
-	private       ed25519.PrivateKey
-	secret        protocol.Secret
-	groups        map[protocol.Key]map[netip.AddrPort]*route
-	routes        map[netip.AddrPort]*route
-	stop, done    chan struct{}
-	lease         uint32
-	pending       []byte // one locally initiated handshake before the first path is ready
+	mixedRemotes map[netip.AddrPort]*endpoint
+	native       *nativePeer
+	lastReady    time.Time
+	measure      bool
+	clientGroup  groupActivity
+	activity     map[protocol.Key]*groupActivity
+	mu           sync.RWMutex
+	links        []*link
+	key          protocol.Key
+	private      ed25519.PrivateKey
+	secret       protocol.Secret
+	groups       map[protocol.Key]map[netip.AddrPort]*route
+	routes       map[netip.AddrPort]*route
+	stop, done   chan struct{}
+	lease        uint32
+	pending      []byte // one locally initiated handshake before the first path is ready
 }
 
 var _ conn.Bind = (*Bind)(nil)
@@ -125,7 +128,7 @@ var _ conn.Bind = (*Bind)(nil)
 // independently routed server IP:port per uplink. An optional @localPort
 // provides a fixed UDP source port for OS policy routing to a shared server IP.
 func New(servers []string) (*Bind, error) {
-	b := &Bind{lease: leaseSeconds, histories: make(map[protocol.Key]*handshakeHistory)}
+	b := &Bind{lease: leaseSeconds, activity: make(map[protocol.Key]*groupActivity)}
 	if len(servers) > maxPaths {
 		return nil, fmt.Errorf("more than %d paths", maxPaths)
 	}
@@ -237,7 +240,7 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 			l.has6 = !l.has4
 		}
 	}
-	b.histories = make(map[protocol.Key]*handshakeHistory)
+	b.activity = make(map[protocol.Key]*groupActivity)
 	b.groups = make(map[protocol.Key]map[netip.AddrPort]*route)
 	b.routes = make(map[netip.AddrPort]*route)
 	b.stop = make(chan struct{})
@@ -302,12 +305,17 @@ func sendUplink(l *link, bufs [][]byte) error {
 }
 
 func (b *Bind) sendLocked(bufs [][]byte, e *endpoint, now time.Time) (sent, usable bool, err error) {
-	record := func(x error) {
+	copies := 0
+	record := func(x error, counts *pathCounts) {
 		usable = true
 		if x != nil {
 			err = x
 		} else {
 			sent = true
+			if b.measure {
+				counts.tx.Add(uint64(len(bufs)))
+				copies++
+			}
 		}
 	}
 	if b.private != nil {
@@ -316,14 +324,24 @@ func (b *Bind) sendLocked(bufs [][]byte, e *endpoint, now time.Time) (sent, usab
 		}
 		for _, l := range b.links {
 			if now.Before(l.until) && (l.path == nil || !l.path.failed.Load()) {
-				record(sendUplink(l, bufs))
+				record(sendUplink(l, bufs), &l.counts)
 			}
 		}
 	} else {
 		for _, r := range b.groups[e.key] {
 			if now.Before(r.until) {
-				record(b.links[0].tx.Send(bufs, r.end.Endpoint))
+				record(b.links[0].tx.Send(bufs, r.end.Endpoint), &r.counts)
 			}
+		}
+	}
+	if copies > 0 {
+		group := &b.clientGroup
+		if b.private == nil {
+			group = b.activity[e.key]
+		}
+		group.sent.Add(uint64(len(bufs)))
+		if copies > 1 {
+			group.extraCopies.Add(uint64(copies-1) * uint64(len(bufs)))
 		}
 	}
 	return
@@ -407,7 +425,10 @@ func (b *Bind) receiver(l *link, recv conn.ReceiveFunc) conn.ReceiveFunc {
 			if data {
 				if b.private != nil {
 					if now.Before(l.until) || (b.native != nil && b.native.pinned) {
-						if p[0] != 4 && !b.clientHistory.first(p, now) {
+						if b.measure && now.Before(l.until) {
+							l.counts.rx.Add(1)
+						}
+						if p[0] != 4 && !b.clientGroup.first(p, now) {
 							sizes[i] = 0
 							continue
 						}
@@ -421,7 +442,10 @@ func (b *Bind) receiver(l *link, recv conn.ReceiveFunc) conn.ReceiveFunc {
 					if b.mixedRemotes != nil {
 						p[3] = 0
 					}
-					if p[0] != 4 && !r.history.first(p, now) {
+					if b.measure {
+						r.counts.rx.Add(1)
+					}
+					if p[0] != 4 && !r.group.first(p, now) {
 						sizes[i] = 0
 						continue
 					}
@@ -527,7 +551,7 @@ func (b *Bind) remove(addr netip.AddrPort, r *route) {
 	delete(b.routes, addr)
 	if len(g) == 0 {
 		delete(b.groups, r.end.key)
-		delete(b.histories, r.end.key)
+		delete(b.activity, r.end.key)
 	}
 }
 
@@ -571,9 +595,9 @@ func (b *Bind) register(ep *conn.StdNetEndpoint, key protocol.Key, id protocol.P
 	if g == nil {
 		g = make(map[netip.AddrPort]*route)
 		b.groups[key] = g
-		b.histories[key] = new(handshakeHistory)
+		b.activity[key] = new(groupActivity)
 	}
-	r := &route{history: b.histories[key], named: named, id: id, end: &endpoint{b, ep, key}, until: until}
+	r := &route{group: b.activity[key], named: named, id: id, end: &endpoint{b, ep, key}, until: until}
 	g[addr] = r
 	b.routes[addr] = r
 	return true

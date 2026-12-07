@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"github.com/porech/engarde/v2/internal/traffic"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -27,20 +29,23 @@ func endpointOf(a *net.UDPAddr) endpoint {
 }
 
 type group struct {
-	key     protocol.Key
-	backend *net.UDPConn
-	paths   map[endpoint]*path
+	sent, extra uint64 // First for atomic alignment on 32-bit platforms.
+	key         protocol.Key
+	backend     *net.UDPConn
+	paths       map[endpoint]*path
 }
 
 type path struct {
 	// Keep this atomic field aligned on 32-bit targets.
 	lastReceived int64
+	tx, rx       uint64
 	addr         *net.UDPAddr
 	group        *group
 	until        time.Time
 }
 
 type relay struct {
+	measure      bool
 	public       *net.UDPConn
 	backend      *net.UDPAddr
 	secret       protocol.Secret
@@ -144,11 +149,27 @@ func (r *relay) snapshot(now time.Time) []webSocket {
 	return out
 }
 
-func (r *relay) send(p []byte, addr *net.UDPAddr) {
+func (r *relay) replicationStatus(now time.Time) []traffic.Group {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	result := []traffic.Group{}
+	for key, g := range r.groups {
+		group := traffic.NewGroup(fmt.Sprintf("Incoming %x", key[:8]), atomic.LoadUint64(&g.sent), atomic.LoadUint64(&g.extra))
+		for _, p := range g.paths {
+			group.AddPath("UDP", p.addr.String(), now.Before(p.until), atomic.LoadUint64(&p.tx), atomic.LoadUint64(&p.rx))
+		}
+		result = append(result, group)
+	}
+	traffic.Sort(result)
+	return result
+}
+
+func (r *relay) send(p []byte, addr *net.UDPAddr) error {
 	if r.writeTimeout > 0 {
 		r.public.SetWriteDeadline(time.Now().Add(r.writeTimeout))
 	}
-	_, _ = r.public.WriteToUDP(p, addr)
+	_, err := r.public.WriteToUDP(p, addr)
+	return err
 }
 
 func (r *relay) fromBackend(g *group) {
@@ -167,9 +188,19 @@ func (r *relay) fromBackend(g *group) {
 			continue
 		}
 		r.mu.RLock()
+		copies := uint64(0)
 		for _, p := range g.paths {
 			if time.Now().Before(p.until) {
-				r.send(buf[:n], p.addr)
+				if err := r.send(buf[:n], p.addr); err == nil && r.measure {
+					atomic.AddUint64(&p.tx, 1)
+					copies++
+				}
+			}
+		}
+		if copies > 0 {
+			atomic.AddUint64(&g.sent, 1)
+			if copies > 1 {
+				atomic.AddUint64(&g.extra, copies-1)
 			}
 		}
 		r.mu.RUnlock()
@@ -181,6 +212,9 @@ func (r *relay) dispatch(p []byte, addr *net.UDPAddr, now time.Time) {
 		r.mu.RLock()
 		route := r.paths[endpointOf(addr)]
 		if route != nil && now.Before(route.until) {
+			if r.measure {
+				atomic.AddUint64(&route.rx, 1)
+			}
 			atomic.StoreInt64(&route.lastReceived, now.Unix())
 			backend := route.group.backend
 			r.mu.RUnlock()

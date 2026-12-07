@@ -105,6 +105,10 @@ func NewManaged(groups [][]string, opts Options) (*ProfileBind, error) {
 	if err != nil {
 		return nil, err
 	}
+	p.listener.measure = opts.WebManager.ListenAddr != ""
+	for _, ep := range p.remotes {
+		ep.owner.measure = p.listener.measure
+	}
 	if len(groups) == 0 && (opts.ListenAddr != "" || opts.WriteTimeout != 0) {
 		if err := p.configureListener(opts); err != nil {
 			return nil, err

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/porech/engarde/v2/internal/assets"
+	"github.com/porech/engarde/v2/internal/traffic"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -127,13 +128,26 @@ func webGetList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 	}
+	sendingChannelsMutex.RLock()
+	group := traffic.NewGroup(clConfig.DstAddr, packetsSent, extraCopies)
+	for name, r := range sendingChannels {
+		label := getLabelByIfname(name)
+		if label != "" {
+			name = label + " (" + name + ")"
+		}
+		group.AddPath(name, r.DstAddr.String(), time.Now().Before(r.validation.until), r.tx, r.rx)
+	}
+	sendingChannelsMutex.RUnlock()
+	groups := []traffic.Group{group}
+	traffic.Sort(groups)
 	rspObject := struct {
-		Type          string         `json:"type"`
-		Version       string         `json:"version"`
-		Description   string         `json:"description"`
-		ListenAddress string         `json:"listenAddress"`
-		Interfaces    []webInterface `json:"interfaces"`
-	}{"client", Version, clConfig.Description, clConfig.ListenAddr, rspInterfaces}
+		Replication   []traffic.Group `json:"replication"`
+		Type          string          `json:"type"`
+		Version       string          `json:"version"`
+		Description   string          `json:"description"`
+		ListenAddress string          `json:"listenAddress"`
+		Interfaces    []webInterface  `json:"interfaces"`
+	}{groups, "client", Version, clConfig.Description, clConfig.ListenAddr, rspInterfaces}
 	rspJSON, err := json.Marshal(rspObject)
 	if err != nil {
 		w.WriteHeader(500)

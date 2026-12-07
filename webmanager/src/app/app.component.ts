@@ -6,7 +6,7 @@ import { getScaleInAnimation } from './animations/scalein.animation';
 import { MatDialog, MatDialogRef } from '@angular/material/dialog';
 import { getSlideOutAnimation } from './animations/slideout.animation';
 import { DialogComponent } from './components/dialog/dialog.component';
-import { RespModel } from './models/resp.model';
+import { ReplicationGroup, RespModel } from './models/resp.model';
 
 @Component({
     selector: 'app-root',
@@ -22,6 +22,8 @@ export class AppComponent {
   public listenAddress: string
   public description: string
   public ifaces: IfaceModel[]
+  public replication?: ReplicationGroup[]
+  public recentCopies = new Map<string, number>();
   public sockets: SocketModel[]
   public errorMessage;
   public loaded : boolean = false;
@@ -42,6 +44,15 @@ export class AppComponent {
       this.loaded = true;
       this.type = resp.type
       this.version = resp.version
+      const previous = new Map((this.replication || []).map(group => [group.name, group] as const));
+      this.recentCopies.clear();
+      this.replication = resp.replication;
+      for (const group of this.replication || []) {
+        const last = previous.get(group.name);
+        if (last && group.sent > last.sent && group.extraCopies >= last.extraCopies) {
+          this.recentCopies.set(group.name, 1 + (group.extraCopies - last.extraCopies) / (group.sent - last.sent));
+        }
+      }
       this.description = resp.description
       this.listenAddress = resp.listenAddress
       if(this.type == 'client') {
@@ -59,6 +70,7 @@ export class AppComponent {
     }, err => {
       this.getListErrors += 1;
       if(this.getListErrors >= 2) {
+        this.replication = undefined;
         this.type = null;
         this.loaded = true;
         this.errorMessage = err.statusText || err.message ;

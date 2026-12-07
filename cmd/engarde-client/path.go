@@ -30,7 +30,11 @@ func (r *sendingRoutine) sendData(p []byte) error {
 		p[3] = protocol.UplinkMarker
 		defer func() { p[3] = 0 }()
 	}
-	return r.send(p)
+	err := r.send(p)
+	if err == nil && clConfig.WebManager.ListenAddr != "" {
+		r.tx++
+	}
+	return err
 }
 
 // Called under sendingChannelsMutex. A renewal leaves the existing lease
@@ -89,6 +93,9 @@ func (r *sendingRoutine) control(p []byte, now time.Time) error {
 			if err := r.sendData(pending); err != nil {
 				return err
 			}
+			if clConfig.WebManager.ListenAddr != "" {
+				packetsSent++
+			}
 			pending = nil
 		}
 	case protocol.Revalidate:
@@ -146,6 +153,9 @@ func runPath(name string, r *sendingRoutine, wg *net.UDPConn) {
 		now = time.Now()
 		sendingChannelsMutex.Lock()
 		if protocol.Data(p) {
+			if now.Before(r.validation.until) && clConfig.WebManager.ListenAddr != "" {
+				r.rx++
+			}
 			if localPeer != nil && now.Before(r.validation.until) {
 				r.LastRec = now.Unix()
 				_, err = wg.WriteToUDP(p, localPeer)
@@ -184,6 +194,13 @@ func receiveFromWireguard(sock *net.UDPConn) {
 			if err := r.sendData(p); err != nil {
 				removeRoutine(name)
 				continue
+			}
+			if clConfig.WebManager.ListenAddr != "" {
+				if sent {
+					extraCopies++
+				} else {
+					packetsSent++
+				}
 			}
 			sent = true
 		}

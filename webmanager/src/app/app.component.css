@@ -121,3 +121,13 @@
         display: none;
     }
 }
+
+.replication { margin: 20px; }
+.replication h2 { font-size: 1.15rem; }
+.replication h3 { margin: 0 0 12px; overflow-wrap: anywhere; }
+.replication-group { padding: 16px; margin-bottom: 12px; }
+.replication-summary { display: flex; flex-wrap: wrap; gap: 8px 24px; }
+.replication-table { overflow-x: auto; margin-top: 12px; }
+.replication table { border-collapse: collapse; width: 100%; }
+.replication th, .replication td { padding: 6px 12px 6px 0; text-align: left; }
+.replication td:nth-last-child(-n+2), .replication th:nth-last-child(-n+2) { text-align: right; font-variant-numeric: tabular-nums; }

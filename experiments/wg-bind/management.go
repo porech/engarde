@@ -2,7 +2,9 @@ package wgbind
 
 import (
 	"fmt"
+	"github.com/porech/engarde/v2/internal/traffic"
 	"io"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,6 +36,52 @@ type socketStatus struct {
 	Last    *int64 `json:"last"`
 }
 
+type pathCounts struct{ tx, rx atomic.Uint64 }
+
+type groupActivity struct {
+	handshakeHistory
+	sent, extraCopies atomic.Uint64
+}
+
+// Caller holds the profile lifecycle and discovery locks, as in ManagementStatus.
+func (p *ProfileBind) replicationStatus(now time.Time) []traffic.Group {
+	result := []traffic.Group{}
+	for addr, ep := range p.remotes {
+		b := ep.owner
+		b.mu.RLock()
+		g := traffic.NewGroup(addr.String(), b.clientGroup.sent.Load(), b.clientGroup.extraCopies.Load())
+		for _, l := range b.links {
+			name := "UDP"
+			valid := now.Before(l.until)
+			if l.path != nil {
+				name = l.path.spec.name
+				if label := p.discovery.opts.InterfaceLabels[name]; label != "" {
+					name = label + " (" + name + ")"
+				}
+				valid = valid && !l.path.failed.Load()
+			} else if l.localPort != 0 {
+				name = fmt.Sprintf("UDP :%d", l.localPort)
+			}
+			g.AddPath(name, l.addr.String(), valid, l.counts.tx.Load(), l.counts.rx.Load())
+		}
+		b.mu.RUnlock()
+		result = append(result, g)
+	}
+	b := p.listener
+	b.mu.RLock()
+	for key, routes := range b.groups {
+		activity := b.activity[key]
+		g := traffic.NewGroup(fmt.Sprintf("Incoming %x", key[:8]), activity.sent.Load(), activity.extraCopies.Load())
+		for addr, r := range routes {
+			g.AddPath("UDP", addr.String(), now.Before(r.until), r.counts.tx.Load(), r.counts.rx.Load())
+		}
+		result = append(result, g)
+	}
+	b.mu.RUnlock()
+	traffic.Sort(result)
+	return result
+}
+
 func age(unix int64) *int64 {
 	if unix == 0 {
 		return nil
@@ -49,6 +97,9 @@ func (p *ProfileBind) ManagementStatus() (map[string]any, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	state := map[string]any{"version": "Engarde v2", "description": d.opts.Description, "listenAddress": d.opts.ListenAddr}
+	if p.listener.measure {
+		state["replication"] = p.replicationStatus(time.Now())
+	}
 	if len(d.groups) == 0 && len(p.outgoing) == 0 {
 		state["type"] = "server"
 		state["dstAddress"] = d.tunnel
