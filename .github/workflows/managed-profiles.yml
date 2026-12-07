@@ -68,12 +68,18 @@ jobs:
           go build -o "$RUNNER_TEMP/wg-engarde" ./cmd/wg-engarde
           go build -o "$RUNNER_TEMP/probe" network/testdata/discovery_probe.go
           docker build -t engarde-v2-nettest-local ../../tests/network
-          docker run --rm --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --security-opt apparmor=unconfined \
+          guest=$(docker run -d --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --security-opt apparmor=unconfined \
             --sysctl net.ipv4.conf.all.src_valid_mark=1 --device=/dev/net/tun \
-            -v "$RUNNER_TEMP/wg-engarde:/usr/bin/wg-engarde:ro" -v "$RUNNER_TEMP/probe:/probe:ro" \
-            -v "$PWD/network/profile.sh:/profile.sh:ro" -e DISCOVERY=1 -e PROBE=/probe \
-            engarde-v2-nettest-local sh /profile.sh
+            engarde-v2-nettest-local sleep infinity)
+          trap 'docker rm -f "$guest" >/dev/null' EXIT
+          docker cp "$RUNNER_TEMP/wg-engarde" "$guest:/usr/bin/wg-engarde"
+          docker cp "$RUNNER_TEMP/probe" "$guest:/probe"
+          docker cp network/profile.sh "$guest:/profile.sh"
+          docker exec -e DISCOVERY=1 -e PROBE=/probe "$guest" sh /profile.sh
           go build -o "$RUNNER_TEMP/wireguard-go" golang.zx2c4.com/wireguard
           export WG_GO_BIN="$RUNNER_TEMP/wireguard-go" WG_ENGARDE_BIN="$RUNNER_TEMP/wg-engarde"
           python3 -B network/roam.py --auto --shared
           python3 -B network/roam.py --mixed
+      - name: Show kernel audit messages on failure
+        if: failure()
+        run: sudo journalctl -k --since '10 minutes ago' --grep 'DENIED|SECCOMP' --no-pager

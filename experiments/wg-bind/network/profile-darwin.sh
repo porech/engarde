@@ -30,9 +30,8 @@ device=$(cat "/var/run/wireguard/$name.name")
 wg-engarde status "$profile" | grep 'MTU: 1350'
 ifconfig "$device" | grep '198.18.51.1'
 ifconfig "$device" | grep 'fd13:51::1'
-for dst in 198.18.51.2 fd13:51::2; do
-	route -n get "$dst" | grep -Eq "interface: $device$"
-done
+route -n get -inet 198.18.51.2 | grep -Eq "interface: $device$"
+route -n get -inet6 fd13:51::2 | grep -Eq "interface: $device$"
 wg-engarde down "$profile"
 up=0
 [[ -e $dir/down ]]
