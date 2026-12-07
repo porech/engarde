@@ -63,6 +63,8 @@ jobs:
       - working-directory: experiments/wg-bind
         run: |
           go test -race ./...
+          # The network tests run these binaries in Alpine containers.
+          export CGO_ENABLED=0
           go build -o "$RUNNER_TEMP/wg-engarde" ./cmd/wg-engarde
           go build -o "$RUNNER_TEMP/probe" network/testdata/discovery_probe.go
           docker build -t engarde-v2-nettest-local ../../tests/network
