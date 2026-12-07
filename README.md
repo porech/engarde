@@ -44,7 +44,7 @@ Sign in to GitHub, open a successful v2 build and download the artifact for your
 
 ### One studio, one laptop, two Internet connections
 
-1. Install `wg-engarde` on both hosts and check the requirements for your OS. Linux needs TUN, Bash, `wg` and iproute2. macOS needs `wg` and Bash 4+ on the path used by sudo. On Windows, install the matching Wintun DLL alongside the executable and use an elevated PowerShell. On OpenWrt, use the Linux binary for the router's architecture and configure its firewall zone and forwarding. [Platform setup](experiments/wg-bind/README.md#managed-profiles)
+1. Install `wg-engarde` on both hosts and check the requirements for your OS. Linux needs TUN, Bash, `wg` and iproute2. macOS needs `wg` and Bash 4+ on the path used by sudo. On Windows, install the matching Wintun DLL alongside the executable and use an elevated PowerShell. On OpenWrt, install the v2 packages, select the profile in LuCI and configure the firewall zone and forwarding. [OpenWrt installation and LuCI guide](https://github.com/porech/openwrt-engarde/tree/v2) [Platform setup](experiments/wg-bind/README.md#managed-profiles)
 2. Prepare a WireGuard profile on each host. You can reuse existing keys and tunnel addresses. Here is a minimal pair for this example. Replace the key placeholders and the example public address with your own. Allow or forward UDP 51820 to the studio. Each laptop uplink needs a working route to that address.
 
 **Studio — `studio.conf`**
