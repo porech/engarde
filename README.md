@@ -1,44 +1,103 @@
-# Engarde v2
+# Engarde — Don't lose that packet!
 
-Engarde keeps a WireGuard tunnel connected over multiple uplinks. It was built for live radio, where a lost audio packet matters more than the bandwidth used to send a second copy. When both ends run Engarde, each validated path carries a copy and WireGuard accepts the first one that arrives. A standard WireGuard peer can use the same managed server and receives a single copy.
+We built Engarde to get live audio back to a radio studio. A 64 kbit/s Opus stream will fit on almost any mobile connection. The hard part is keeping a reporter on air when a perfectly good 4G link disappears halfway through a sentence. Take two modems from different carriers, send the audio over both, and the studio can use whichever copy gets there first. If someone offers you Wi-Fi halfway through the broadcast, Engarde can pick that up too.
 
-**v2 is in development and is the recommended starting point for new installations.** Existing v1 deployments use the [master branch](https://github.com/porech/engarde/tree/master). The planned transition will make v2 the default branch under the name `main` and preserve today's `master` as `v1`.
+**Engarde v2 is in development and is the recommended starting point for new installations.** We plan to make it the default branch under the name `main` and preserve today's `master` as `v1`. [Using v1? Read its guide here.](https://github.com/porech/engarde/tree/master)
+
+## How does it work?
+
+Imagine the laptop has Wi-Fi and LTE, and the studio has a single public UDP port. When the laptop sends an audio packet into the tunnel, WireGuard encrypts it once. Engarde sends that encrypted packet over each validated uplink. WireGuard at the studio accepts the first valid copy and discards duplicates. The studio sends replies back over the paths registered for that laptop. The audio application sees one ordinary tunnel in both directions.
+
+WireGuard already supports roaming. What matters for live audio is **when the second link carries traffic**. With Engarde, the LTE copy is already on its way when Wi-Fi stalls. There is no failover timer to wait out. If both links lose the same packet, it can still be lost. Two links that share a congested gateway can stall together.
+
+## What's the catch?
+
+Both connections carry the whole stream. On two healthy uplinks, budget roughly twice the usual tunnel traffic across the two data plans. Each one needs enough bandwidth to carry the stream on its own. For a live broadcast, we'd happily spend those extra kilobits to keep a sentence on air.
+
+## What do I gain over v1?
+
+**A shorter path for each packet.** v1 handed encrypted packets to a separate UDP relay on each host. In v2 managed mode, `wg-engarde` runs wireguard-go and sends the copies directly from its UDP transport. That removes the local relay socket hop on each end. On Linux it also handles packets in batches, without waiting to fill a batch. Replication adds no bytes to a WireGuard data packet. Each extra copy still costs bandwidth and CPU.
+
+If you keep the separate relay, expect performance close to v1. In our two-path Linux ARM64 VM test at 600 Mbit/s offered upstream, the v1 relay delivered 598.48 Mbit/s and the v2 relay delivered 599.11 Mbit/s. [Relay measurements](tests/network/README.md#reference-measurements)
+
+For the live-radio case, we also tested the integrated transport with 32-byte UDP echo packets and 2% simulated loss in each direction on each path. Across three runs, one path returned 1,723 of 1,800 echoes. Two paths returned 1,799, with zero duplicates delivered to the application. Median round-trip time was about 12 ms in both configurations. This was a Linux VM test of the v2 transport with fixed paths. [Managed benchmark and test conditions](experiments/wg-bind/README.md#reproducing-the-tests)
+
+**One listener, separate return paths for each client.** A v1 relay kept one list of recently seen addresses and copied return traffic to that list. WireGuard encrypted the contents, but another address on the list could receive copies of someone else's encrypted traffic. Running a separate server per client kept those lists apart.
+
+In v2, the server challenges each new return address. The client proves it can receive the challenge there and signs the response with a temporary Engarde key generated at startup. The server groups that client's validated paths and sends its return traffic to that group. A data packet alone cannot add or renew an address. WireGuard still decides which peer may use the tunnel, using the public keys in your profile. There is no additional shared secret to distribute. If a network reassigns the same public IP **and** UDP port before a move is validated, an encrypted packet can still go to the previous address during that transition. [Path validation protocol](docs/protocol-v2.md) · [Address changes](experiments/wg-bind/README.md#address-changes)
 
 ## Getting started
 
-1. Download a development build from [Build Engarde runs for v2](https://github.com/porech/engarde/actions/workflows/build.yml?query=branch%3Av2). Sign in to GitHub, open a successful run, and download the artifact for your operating system. Extract the archive for your CPU inside it. Each artifact includes SHA-256 checksums. Alternatively, [build from source](BUILDING.md).
-2. Prepare a normal WireGuard profile, such as `office.conf`. List each peer once in a `[Peer]` section with its public key, allowed IPs and optional endpoint. On the listening host, set `ListenPort` and allow or forward that UDP port. For redundancy, run Engarde on both hosts and give each client uplink a working route to its peer.
-3. Install the [dependencies for your platform](experiments/wg-bind/README.md#managed-profiles). On Linux or macOS, with the binary on PATH, run:
+Sign in to GitHub, open a successful v2 build and download the artifact for your operating system. Inside it, extract the archive for your CPU. It contains `wg-engarde`, the two standalone relay programs and their license notices. The artifact includes SHA-256 checksums. [Download a v2 development build](https://github.com/porech/engarde/actions/workflows/build.yml?query=branch%3Av2) · [Build from source](BUILDING.md)
 
-```sh
-sudo wg-engarde up /etc/wireguard/office.conf
-sudo wg-engarde status /etc/wireguard/office.conf
-sudo wg-engarde down /etc/wireguard/office.conf
+### One studio, one laptop, two Internet connections
+
+1. Install `wg-engarde` on both hosts and check the requirements for your OS. Linux needs TUN, Bash, `wg` and iproute2. macOS needs `wg` and Bash 4+ on the path used by sudo. On Windows, install the matching Wintun DLL alongside the executable and use an elevated PowerShell. On OpenWrt, use the Linux binary for the router's architecture and configure its firewall zone and forwarding. [Platform setup](experiments/wg-bind/README.md#managed-profiles)
+2. Prepare a WireGuard profile on each host. You can reuse existing keys and tunnel addresses. Here is a minimal pair for this example. Replace the key placeholders and the example public address with your own. Allow or forward UDP 51820 to the studio. Each laptop uplink needs a working route to that address.
+
+**Studio — `studio.conf`**
+
+```ini
+[Interface]
+PrivateKey = <studio-private-key>
+Address = 192.168.5.1/24
+ListenPort = 51820
+
+[Peer]
+PublicKey = <laptop-public-key>
+AllowedIPs = 192.168.5.2/32
 ```
 
-The managed device uses wireguard-go. It creates the virtual interface, applies the profile and discovers uplinks as interfaces appear, disappear or change address. Windows uses a service and requires the matching Wintun DLL. On OpenWrt, use the Linux build for the router architecture and configure the firewall zone and forwarding. The managed profile currently starts from the CLI.
+**Laptop — `field.conf`**
 
-### Monitoring and uplink selection
+```ini
+[Interface]
+PrivateKey = <laptop-private-key>
+Address = 192.168.5.2/24
 
-For a client, an optional `office.yml` alongside `office.conf` can label or exclude interfaces and enable the embedded web manager. The following example makes the dashboard available on the local host at port 9001:
+[Peer]
+PublicKey = <studio-public-key>
+AllowedIPs = 192.168.5.1/32
+Endpoint = 198.51.100.32:51820
+```
+
+3. Start the profiles. On Linux or macOS, with the files in the current directory, run `sudo wg-engarde up ./studio.conf` at the studio and `sudo wg-engarde up ./field.conf` on the laptop. Engarde creates the virtual interface, assigns its addresses, installs the profile's routes and discovers eligible uplinks. On Windows the equivalent command is `wg-engarde.exe up C:\VPN\field.conf`.
+4. From the laptop, ping `192.168.5.1`. Once both paths are carrying traffic, disconnect Wi-Fi and watch the ping over LTE. Reconnect Wi-Fi and watch it rejoin. Use `sudo wg-engarde status ./field.conf` to inspect the tunnel and `sudo wg-engarde down ./field.conf` to stop it.
+
+### What if I have more than one laptop?
+
+Add one `[Peer]` per laptop to the studio profile, each with its own public key and tunnel address in `AllowedIPs`. All of them can use the same studio port. An ordinary WireGuard client can join too. It exchanges ordinary WireGuard traffic on one path. Two Engarde endpoints negotiate replication automatically, so you only list each peer once.
+
+### What if each cable leads to a different address?
+
+Say two studio machines are connected by separate Ethernet runs. Put the first destination in the peer's usual WireGuard `Endpoint`. If the second cable is on `eth1` and reaches the other machine at `192.168.2.2`, put this in `field.yml` alongside `field.conf` on the initiating machine. The other interfaces keep using the primary endpoint.
 
 ```yaml
 client:
-  interfaceLabels: {eth0: Fiber, wwan0: LTE}
+  dstOverrides:
+    - ifName: eth1
+      dstAddr: "192.168.2.2:51820"
+```
+
+## How can I see whether both links are doing any work?
+
+Enable the embedded web manager in the optional YAML next to your profile. For the laptop, add these settings under `client` in `field.yml`, then bring the profile down and up again. Use your actual interface names (`wg-engarde list-interfaces` will show them).
+
+```yaml
+client:
+  interfaceLabels: {wlan0: Wi-Fi, wwan0: LTE}
   webManager:
     listenAddr: "127.0.0.1:9001"
 ```
 
-Use `server.webManager` on a passive server. The dashboard shows validated paths, local TX and RX counts, additional copies and the observed replication factor. With four healthy paths, 20 datagrams can produce 60 additional copies. During a failure, a path can remain registered until its lease expires. The [managed profile guide](experiments/wg-bind/README.md) covers exclusions, per-interface destinations, fixed paths, authentication and mixed WireGuard/Engarde peers.
+Open `http://127.0.0.1:9001` on the laptop while the ping is running. Look at TX and RX for each path and the live replication factor. With two working paths, 20 outgoing tunnel datagrams should produce 20 extra copies and a factor near 2. A path can stay listed until its registration expires, so watch the counters as you unplug a link. On a passive studio server, use `server.webManager` to see the registered client addresses. [Dashboard, exclusions and authentication](experiments/wg-bind/README.md#automatic-uplinks)
 
-## Relay mode and migration from v1
+## Can I keep my existing WireGuard interface?
 
-Keep an externally managed WireGuard interface by running `engarde-client` and `engarde-server` with their YAML configuration. Upgrade the Engarde programs at both ends together. The v2 control protocol is incompatible with v1. A v2 relay server can serve multiple clients on one UDP port; WireGuard continues to authenticate each peer. [Relay setup and examples](docs/relay.md) · [Sample YAML](engarde.yml.sample) · [Wire protocol](docs/protocol-v2.md)
+Yes. Use the v2 `engarde-client` and `engarde-server` relay programs if the kernel, a router or another application already manages WireGuard for you. Upgrade both Engarde ends together because v1 and v2 use incompatible signaling. To switch to managed mode instead, stop the old tunnel and relay, set the client's WireGuard `Endpoint` to the studio's public address, and start the profile with `wg-engarde up`. [Relay setup and examples](docs/relay.md) · [Sample YAML](engarde.yml.sample)
 
-To move from a relay to a managed tunnel, use your WireGuard profile and change the remote `Endpoint` from the local relay to the public Engarde address. Existing Engarde YAML can also supply the remote address during migration. Stop the old tunnel and relay before starting a managed profile that owns the same interface or port.
+## Can I ask for help?
 
-## Development
-
-[Build and test instructions](BUILDING.md) · [Relay network resilience tests](tests/network/README.md) · [Managed network tests and benchmarks](experiments/wg-bind/README.md)
+Of course! If a setup behaves differently from what you expected, tell us which platforms and uplinks you're using and what you see in the dashboard. [Open an issue](https://github.com/porech/engarde/issues)
 
 Engarde is distributed under the [GNU GPL v2](LICENSE.txt). The logo is based on the Go gopher designed by Renée French and licensed under [Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/).
